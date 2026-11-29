@@ -341,8 +341,16 @@ export const API = {
                 if (!charItem || !charItem.avatar) return;
 
                 let charData = charItem;
+                // 浅层对象里已经带了主世界书/角色书的名字，就不必再拉整张卡（省下每张卡一次 /api/characters/get）
+                // 只有两处都没有时，才回退去取完整卡数据
+                const shallowData = charItem && charItem.data;
+                const shallowExts = shallowData && shallowData.extensions;
+                const hasPrimaryShallow = !!(shallowExts && shallowExts.world);
+                const hasBookShallow = !!(shallowData && shallowData.character_book_name)
+                    || !!(shallowData && shallowData.character_book && (shallowData.character_book.name || typeof shallowData.character_book === 'string'));
+                const hasShallowBinding = hasPrimaryShallow || hasBookShallow;
                 // 如果内存中只是浅层对象，则请求完整数据以获取绑定的世界书
-                if (charItem.shallow || !charItem.data) {
+                if (!hasShallowBinding && (charItem.shallow || !charItem.data)) {
                     try {
                         const res = await fetch('/api/characters/get', {
                             method: 'POST',
@@ -359,7 +367,7 @@ export const API = {
                 const curCharName = charData.name || charItem.name || '未知角色';
 
                 if (dataFields) {
-                    const primaryWb = dataFields.extensions?.world || dataFields.world || dataFields.world_info || dataFields.lorebook || dataFields.character_book?.name || (typeof dataFields.character_book === 'string' ? dataFields.character_book : null);
+                    const primaryWb = dataFields.extensions?.world || dataFields.world || dataFields.world_info || dataFields.lorebook || dataFields.character_book_name || dataFields.character_book?.name || (typeof dataFields.character_book === 'string' ? dataFields.character_book : null);
                     if (primaryWb && typeof primaryWb === 'string') {
                         initBook(primaryWb);
                         if (!boundMap[primaryWb].primary.includes(curCharName)) {
