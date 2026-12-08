@@ -265,7 +265,7 @@ const assert = require('assert/strict');
    await page.locator('.wb-quick-widget').evaluate(el=>el.dataset.klTheme='light');
  }
  const track=toggle.locator('.wb-quick-switch-track');
- assert.equal(await track.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(38, 38, 36)');
+ await page.waitForFunction(el=>getComputedStyle(el).backgroundColor==='rgb(38, 38, 36)',await track.elementHandle());
  assert.equal(await track.evaluate(el=>getComputedStyle(el).flexDirection),'row');
  const snapshot=quick.getByRole('button',{name:longName+'的条目快照'});
  const rects=await Promise.all([quick.boundingBox(),toggle.boundingBox(),snapshot.boundingBox()]);
