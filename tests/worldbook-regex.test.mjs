@@ -124,6 +124,15 @@ test('failed book load removes old runtime copies without deleting ordinary rule
     assert.equal(state.settings.regex[0].id, 'user');
 });
 
+test('a missing book before a healthy book does not suppress the latter’s filters', async () => {
+    const { state, sync } = await runtime();
+    state.globals = ['missing', 'B'];
+    state.character = { primary: null, additional: [] };
+    state.chat = null;
+    await assert.rejects(sync(), /无法读取/);
+    assert.deepEqual(Array.from(state.settings.regex.filter(core.isManaged), rule => rule[core.OWNER_KEY].book), ['B']);
+});
+
 test('persona book participates in reconciliation', async () => {
     const { state, sync } = await runtime();
     state.persona.persona_description_lorebook = 'B'; await sync();

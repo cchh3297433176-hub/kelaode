@@ -62,13 +62,25 @@ export async function synchronize() {
     queuePanel();
     const next = new Map();
     const copies = [];
+    let unavailable = 0;
     for (const name of names) {
-        const book = await context.loadWorldInfo(name);
-        if (!book) throw new Error(`无法读取世界书「${name}」`);
-        const scripts = readBundle(book);
-        if (scripts.length) {
-            next.set(name, scripts);
-            copies.push(...runtimeCopies(name, scripts));
+        try {
+            const book = await context.loadWorldInfo(name);
+            if (token !== revision) return;
+            if (!book) throw new Error('missing book');
+            const scripts = readBundle(book);
+            if (scripts.length) {
+                next.set(name, scripts);
+                copies.push(...runtimeCopies(name, scripts));
+            }
+        } catch {
+            if (token !== revision) return;
+            unavailable++;
+            // A single failing book must not suppress already-applied filters or
+            // prevent healthy books after it from installing their send filters.
+            if (groups.has(name)) next.set(name, groups.get(name));
+            copies.push(...extension_settings.regex.filter(rule => isManaged(rule)
+                && rule?.[OWNER_KEY]?.book === name));
         }
     }
     const current = getContext();
@@ -90,6 +102,7 @@ export async function synchronize() {
             if (chat[index] && !row.querySelector('.edit_textarea')) updateMessageBlock(index, chat[index]);
         }
     }
+    if (unavailable) throw new Error(`无法读取 ${unavailable} 本世界书的配套正则`);
 }
 
 export function requestRegexSync() {
