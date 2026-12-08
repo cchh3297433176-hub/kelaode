@@ -5,13 +5,15 @@ import { power_user } from '../../../power-user.js';
 import { SCRIPT_TYPES, getScriptsByType, saveScriptsByType, getCurrentPresetAPI, getCurrentPresetName } from '../../regex/engine.js';
 import { API } from './api.js';
 import { STATE } from './state.js';
-import { effectiveWorldbookNames } from './worldbook-chat.js';
-import { readBundle, writeBundle, normalizeRegex, parseRegexImport, isManaged, runtimeCopies, replaceManaged, createRegexId } from './worldbook-regex-core.js';
+import { regexWorldbookNames } from './worldbook-chat.js';
+import { OWNER_KEY, readBundle, writeBundle, normalizeRegex, parseRegexImport, isManaged, runtimeCopies, replaceManaged, createRegexId } from './worldbook-regex-core.js';
 
 let revision = 0;
 let timer;
 const ENABLED_KEY = 'kelaode_worldbook_regex_enabled';
 let initialized = false;
+let appliedChatId;
+let appliedMetadata;
 let groups = new Map();
 let observer;
 let renderPending = false;
@@ -36,16 +38,32 @@ function clearCopies() {
     queuePanel();
 }
 
+export function getWorldbookRegexStatus(name) {
+    if (extension_settings[ENABLED_KEY] === false) return 'off';
+    const rules = groups.get(name);
+    if (!rules?.length) return 'none';
+    return rules.some(rule => !rule.disabled) ? 'on' : 'off';
+}
+
 export async function synchronize() {
     const token = ++revision;
-    // Clear synchronously: a slow previous-chat read must never leak into a new chat.
-    clearCopies();
+    const context = getContext();
+    const { chatId, chatMetadata } = context;
+    if (chatId !== appliedChatId || chatMetadata !== appliedMetadata) clearCopies();
     const names = extension_settings[ENABLED_KEY] === false ? []
-        : effectiveWorldbookNames(await getBoundWorldbooks(), getContext().chatMetadata, world_names);
+        : regexWorldbookNames(await getBoundWorldbooks(), chatMetadata, world_names);
+    if (token !== revision) return;
+    const allowed = new Set(names);
+    // Retain existing filters for books that still apply while refreshing them.
+    // Drop deselected owners immediately, including on a later fetch failure.
+    extension_settings.regex = extension_settings.regex?.filter(script => !isManaged(script)
+        || allowed.has(script?.[OWNER_KEY]?.book)) ?? [];
+    groups = new Map([...groups].filter(([name]) => allowed.has(name)));
+    queuePanel();
     const next = new Map();
     const copies = [];
     for (const name of names) {
-        const book = await getContext().loadWorldInfo(name);
+        const book = await context.loadWorldInfo(name);
         if (!book) throw new Error(`无法读取世界书「${name}」`);
         const scripts = readBundle(book);
         if (scripts.length) {
@@ -53,7 +71,10 @@ export async function synchronize() {
             copies.push(...runtimeCopies(name, scripts));
         }
     }
-    if (token !== revision) return;
+    const current = getContext();
+    if (token !== revision || current.chatId !== chatId || current.chatMetadata !== chatMetadata) return;
+    appliedChatId = chatId;
+    appliedMetadata = chatMetadata;
     // Preserve edits by other plugins that occurred while the books were loading.
     extension_settings.regex = replaceManaged(extension_settings.regex || [], copies);
     groups = next;
@@ -73,7 +94,9 @@ export async function synchronize() {
 
 export function requestRegexSync() {
     ++revision;
-    clearCopies();
+    const context = getContext();
+    if (context.chatId !== appliedChatId || context.chatMetadata !== appliedMetadata
+        || extension_settings[ENABLED_KEY] === false) clearCopies();
     clearTimeout(timer);
     timer = setTimeout(() => synchronize().catch(report), 60);
 }
@@ -166,6 +189,8 @@ function queueWrite(operation) {
     writes = work;
     return work;
 }
+
+export { queueWrite as withWorldbookWriteLock };
 
 export async function saveBookChecked(name, data) {
     const response = await fetch('/api/worldinfo/edit', {

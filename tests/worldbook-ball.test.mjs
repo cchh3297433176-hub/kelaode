@@ -92,3 +92,12 @@ test('cancelled drags restore the saved position, and a larger composer keeps th
     assert.equal(ball.widget.style.top, '452px');
     assert.equal(ball.menu.style.width, '288px');
 });
+
+test('short on-screen-keyboard space uses an inset overlay rather than clipping the quick controls', async () => {
+    const ball = await setup(JSON.stringify({ x: .5, y: .5 }));
+    ball.shell.clientHeight = 250;
+    ball.resize();
+    assert.equal(ball.menu.style.bottom, 'auto');
+    assert.equal(ball.menu.style.top, '-59px');
+    assert.equal(ball.menu.style.maxHeight, '170px');
+});

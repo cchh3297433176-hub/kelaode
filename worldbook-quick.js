@@ -2,9 +2,20 @@ import { getContext, extension_settings } from '../../../extensions.js';
 import { eventSource, event_types } from '../../../../script.js';
 import { API } from './api.js';
 import { effectiveWorldbookNames, writeBookControl } from './worldbook-chat.js';
-import { getBoundWorldbooks, synchronize } from './worldbook-regex.js';
+import { getBoundWorldbooks, getWorldbookRegexStatus } from './worldbook-regex.js';
 import { openWorldbookSnapshots } from './worldbook-snapshots.js';
 import { mountWorldbookBall } from './worldbook-ball.js';
+import { STATE } from './state.js';
+
+const icon = (path, extra = '') => `<svg ${extra} aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
+const icons = {
+    book: icon('M12 7c-3-2.7-6-3-9-2v14c3-1 6-.7 9 2 3-2.7 6-3 9-2V5c-3-1-6-.7-9 2Zm0 0v14', 'data-ball-default'),
+    snapshots: icon('m3 9 9-5 9 5-9 5-9-5Zm0 4 9 5 9-5M3 17l9 5 9-5'),
+    layout: icon('M4 5h16M4 12h16M4 19h16M8 3v4m8 3v4m-6 3v4'),
+    settings: icon('M4 7h16M4 17h16M8 4v6m8 4v6'),
+    close: icon('m6 6 12 12M18 6 6 18'),
+};
+const regexLabel = { on: '正则运行中', off: '配套正则已停用', none: '无运行中的配套正则' };
 
 const SETTINGS_KEY = 'kelaode_worldbook_quick';
 const IMAGE_STORE = 'images';
@@ -175,23 +186,32 @@ async function renderMenu(filters) {
     const revision = ++menuRevision;
     const { chatId } = getContext();
     const pinned = settings().pins;
-    const [bound, available, bindings, character] = await Promise.all([
-        getBoundWorldbooks(), API.getAllBookNames(), pinned.length ? API.getAllBoundBookNames() : {}, API.getCharBindings(),
+    const [bound, available, character] = await Promise.all([
+        getBoundWorldbooks(), API.getAllBookNames(), API.getCharBindings(),
     ]);
     const context = getContext();
     if (revision !== menuRevision || chatId !== context.chatId) return;
-    const pins = pinned.filter(name => available.includes(name));
     const effective = new Set(effectiveWorldbookNames(bound, context.chatMetadata, available));
-    filters.update(pins, bindings, character.primary);
+    const names = [...new Set([...pinned, ...bound, ...effective])].filter(name => available.includes(name));
+    // The editor's management page may already have the full binding index.
+    // Never start a whole character-card scan solely because the ball opened.
+    const bindings = STATE.boundBooksCache?.data ?? Object.fromEntries(
+        (context.characters || []).map(card => card.data?.extensions?.world ?? card.data?.character_book_name)
+            .filter(Boolean).map(name => [name, { primary: [true] }]),
+    );
+    filters.update(names, bindings, character.primary);
     const list = menu.querySelector('[data-quick-list]');
-    redrawMenu = () => renderBookRows(list, filters.visibleNames(), pins.length, effective, bound, chatId);
+    redrawMenu = () => renderBookRows(list, filters.visibleNames(), names.length, effective, chatId, context.chatMetadata);
     redrawMenu();
 }
 
-function renderBookRows(list, names, pinCount, effective, bound, chatId) {
+function renderBookRows(list, names, bookCount, effective, chatId, metadata) {
     list.replaceChildren();
     if (!names.length) {
-        list.textContent = pinCount ? '没有符合筛选条件的快捷世界书' : '在设置中添加常用世界书';
+        const empty = document.createElement('p');
+        empty.className = 'wb-quick-empty';
+        empty.textContent = bookCount ? '没有符合筛选条件的世界书' : '还没有绑定或收藏的世界书';
+        list.append(empty);
         return;
     }
     for (const name of names) {
@@ -200,28 +220,36 @@ function renderBookRows(list, names, pinCount, effective, bound, chatId) {
         const title = document.createElement('span');
         title.className = 'wb-quick-name';
         title.textContent = name;
-        const toggle = createSwitch(name, effective.has(name), enabled => {
+        const details = document.createElement('div');
+        details.className = 'wb-quick-details';
+        const status = document.createElement('small');
+        const regex = getWorldbookRegexStatus(name);
+        status.dataset.regex = regex;
+        status.textContent = regexLabel[regex];
+        details.append(title, status);
+        const toggle = createSwitch(`${name} · 条目注入`, effective.has(name), enabled => {
             try {
-                writeBookControl(getContext(), chatId, name, { enabled: bound.includes(name) === enabled ? undefined : enabled });
+                const current = getContext();
+                if (current.chatMetadata !== metadata) throw new Error('聊天已切换，请重新打开');
+                writeBookControl(current, chatId, name, { injectionEnabled: enabled });
             } catch (error) {
                 toastr.error(error.message, '世界书');
                 return false;
             }
             if (enabled) effective.add(name);
             else effective.delete(name);
-            synchronize().catch(error => toastr.error(error.message, '世界书正则'));
         });
         const snapshots = document.createElement('button');
         snapshots.type = 'button';
         snapshots.className = 'wb-quick-icon';
         snapshots.setAttribute('aria-label', `${name}的条目快照`);
         snapshots.title = '条目快照';
-        snapshots.innerHTML = '<i class="fa-solid fa-layer-group" aria-hidden="true"></i>';
+        snapshots.innerHTML = icons.snapshots;
         snapshots.onclick = () => {
             closeMenu();
             openWorldbookSnapshots(name).catch(error => toastr.error(error.message, '条目快照'));
         };
-        row.append(title, toggle, snapshots);
+        row.append(details, toggle, snapshots);
         list.append(row);
     }
 }
@@ -231,27 +259,44 @@ export function initWorldbookQuick() {
     const composer = document.getElementById('form_sheld');
     if (widget || !shell || !composer) return;
     widget = document.createElement('div');
-    widget.className = 'wb-quick-widget';
+    widget.className = 'wb-quick-widget kl-themed';
     widget.innerHTML = `
         <div id="wb-quick-menu" class="wb-quick-popover" data-quick-menu hidden>
             <div class="wb-quick-head">
-                <div><strong>世界书</strong><small>仅当前聊天</small></div>
-                <button type="button" class="wb-quick-icon" data-settings aria-label="悬浮球设置" title="悬浮球设置"><i class="fa-solid fa-gear" aria-hidden="true"></i></button>
+                <div><strong>世界书</strong><small>只暂停条目注入，不变更绑定或正则</small></div>
+                <span class="wb-quick-head-actions">
+                    <button type="button" class="wb-quick-icon" data-settings aria-label="悬浮球设置" title="悬浮球设置">${icons.settings}</button>
+                    <button type="button" class="wb-quick-icon" data-close-menu aria-label="关闭快捷面板" title="关闭">${icons.close}</button>
+                </span>
             </div>
-            <div class="wb-quick-list" data-quick-list></div>
+            <div class="wb-quick-list" data-quick-list aria-live="polite"></div>
+            <div class="wb-quick-tools">
+                <button type="button" data-layout>${icons.layout}<span>注入布局</span></button>
+                <button type="button" data-layout-snapshots>${icons.snapshots}<span>布局快照</span></button>
+            </div>
         </div>
         <button type="button" class="wb-quick-ball" data-ball aria-label="世界书悬浮球" aria-controls="wb-quick-menu" aria-expanded="false">
-            <i class="fa-solid fa-book-open" data-ball-default aria-hidden="true"></i>
+            ${icons.book}
             <img alt="" draggable="false" data-ball-image hidden>
         </button>`;
     const ball = widget.querySelector('[data-ball]');
     const menu = widget.querySelector('[data-quick-menu]');
     const filters = createBookFilters(() => redrawMenu?.());
     menu.querySelector('[data-quick-list]').before(filters.element);
-    const refreshMenu = () => renderMenu(filters).catch(error => {
-        if (!menu.hidden && !redrawMenu) menu.querySelector('[data-quick-list]').textContent = '无法读取快捷世界书';
-        toastr.error(error.message, '世界书');
-    });
+    const refreshMenu = () => {
+        if (menu.hidden) return;
+        const request = menuRevision + 1;
+        return renderMenu(filters).catch(() => {
+            if (menu.hidden || request !== menuRevision) return;
+            const list = menu.querySelector('[data-quick-list]');
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'wb-quick-retry';
+            retry.textContent = '无法读取世界书 · 重试';
+            retry.onclick = refreshMenu;
+            list.replaceChildren(retry);
+        });
+    };
     ball.onclick = () => {
         if (!menu.hidden) return closeMenu();
         filters.reset();
@@ -265,6 +310,13 @@ export function initWorldbookQuick() {
         closeMenu();
         openWorldbookQuickSettings().catch(error => toastr.error(error.message, '悬浮球设置'));
     };
+    widget.querySelector('[data-close-menu]').onclick = () => { closeMenu(); ball.focus(); };
+    const openLayout = view => {
+        closeMenu();
+        document.dispatchEvent(new CustomEvent('kelaode:open-layout', { detail: { view } }));
+    };
+    widget.querySelector('[data-layout]').onclick = () => openLayout('editor');
+    widget.querySelector('[data-layout-snapshots]').onclick = () => openLayout('snapshots');
     shell.append(widget);
     refreshBallPosition = mountWorldbookBall({ widget, ball, menu, shell, composer, closeMenu });
     document.addEventListener('pointerdown', event => { if (!widget.contains(event.target)) closeMenu(); });
@@ -292,7 +344,7 @@ export async function openWorldbookQuickSettings() {
     ]);
     if (document.querySelector('.wb-quick-settings[open]')) return;
     const dialog = document.createElement('dialog');
-    dialog.className = 'wbr-dialog wbr-picker wb-feature-dialog wb-quick-settings';
+    dialog.className = 'wbr-dialog wbr-picker wb-feature-dialog wb-quick-settings kl-themed';
     dialog.setAttribute('aria-labelledby', 'wb-quick-settings-title');
     dialog.innerHTML = `
         <div class="wbr-toolbar">
@@ -301,7 +353,7 @@ export async function openWorldbookQuickSettings() {
         </div>
         <div class="wb-feature-line" data-visible>显示悬浮球</div>
         <div class="wb-quick-image">
-            <span class="wb-quick-ball" aria-hidden="true"><i class="fa-solid fa-book-open" data-ball-default></i><img alt="" data-ball-image hidden></span>
+            <span class="wb-quick-ball" aria-hidden="true">${icons.book}<img alt="" data-ball-image hidden></span>
             <div>
                 <button type="button" class="menu_button" data-choose>导入图片</button>
                 <small data-image-name></small>

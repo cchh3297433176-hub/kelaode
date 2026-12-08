@@ -1,0 +1,141 @@
+/* The quick surface stays native and shares the main panel's neutral palette. */
+.wb-quick-widget.kl-themed, .wb-quick-settings.kl-themed {
+    --wb-feature-surface: var(--kl-surface, #fff);
+    --wb-feature-soft: var(--kl-input, #f1f1f1);
+    --wb-feature-line: var(--kl-border, #ddd);
+    --wb-feature-ink: var(--kl-text, #222);
+    --wb-feature-muted: var(--kl-muted, #626262);
+    --wb-feature-accent: var(--kl-action, #262626);
+    --wb-feature-on-accent: var(--kl-on-action, #fff);
+}
+body[data-theme="dark"] :is(.wb-quick-widget.kl-themed, .wb-quick-settings.kl-themed) {
+    --wb-feature-surface: var(--kl-surface, #242424);
+    --wb-feature-soft: var(--kl-input, #323232);
+    --wb-feature-line: var(--kl-border, #4a4a4a);
+    --wb-feature-ink: var(--kl-text, #f0f0f0);
+    --wb-feature-muted: var(--kl-muted, #bcbcbc);
+    --wb-feature-accent: var(--kl-action, #eee);
+    --wb-feature-on-accent: var(--kl-on-action, #242424);
+}
+.wb-quick-widget.kl-themed .wb-quick-popover {
+    border-radius: 18px;
+    padding: 4px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-shadow: 0 10px 36px #0003;
+    animation: kl-quick-enter 150ms cubic-bezier(.2,.8,.2,1);
+}
+@keyframes kl-quick-enter {
+    from { opacity: 0; transform: translateY(5px) scale(.98); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.wb-quick-widget.kl-themed .wb-quick-head {
+    padding: 6px 7px 7px 12px;
+    border: 0;
+}
+.wb-quick-widget.kl-themed .wb-quick-head-actions { display: flex; flex: none; gap: 2px; }
+.wb-quick-widget.kl-themed .wb-quick-head small {
+    font-size: .75rem;
+    line-height: 1.3;
+    margin-block-start: .2em;
+}
+.wb-quick-widget.kl-themed .wb-quick-filters {
+    padding: 0 7px 5px 12px;
+    border: 0;
+}
+.wb-quick-widget.kl-themed .wb-quick-filters :is(select, button) {
+    min-height: 44px;
+}
+.wb-quick-widget.kl-themed .wb-quick-list {
+    padding: 0 7px 2px 12px;
+    overscroll-behavior: contain;
+}
+.wb-quick-widget.kl-themed .wb-quick-row {
+    gap: 6px;
+    min-height: 48px;
+    padding-block: 2px;
+}
+.wb-quick-widget.kl-themed .wb-quick-icon {
+    color: var(--wb-feature-ink);
+    background: transparent;
+}
+.wb-quick-widget.kl-themed .wb-quick-details {
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+}
+.wb-quick-widget.kl-themed .wb-quick-details small {
+    color: var(--wb-feature-muted);
+    font-size: .72rem;
+    overflow-wrap: anywhere;
+}
+.wb-quick-widget.kl-themed .wb-quick-tools {
+    flex: none;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+    padding: 5px 7px 6px;
+}
+.wb-quick-widget.kl-themed :is(.wb-quick-tools button, .wb-quick-retry) {
+    appearance: none;
+    box-sizing: border-box;
+    min-width: 0;
+    min-height: 44px;
+    margin: 0;
+    padding: 4px 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--wb-feature-soft);
+    color: var(--wb-feature-ink);
+    cursor: pointer;
+    font: 550 .82rem/1.25 sans-serif;
+}
+.wb-quick-widget.kl-themed .wb-quick-tools svg { flex: none; }
+.wb-quick-widget.kl-themed .wb-quick-tools span { overflow-wrap: anywhere; }
+.wb-quick-widget.kl-themed .wb-quick-empty {
+    color: var(--wb-feature-muted);
+    font-size: .82rem;
+    margin: 6px 0 10px;
+}
+.wb-quick-widget.kl-themed :is(.wb-quick-icon, .wb-quick-tools button, .wb-quick-retry, .wb-quick-ball) {
+    transition: transform 145ms cubic-bezier(.2,.8,.2,1), background-color 145ms ease;
+}
+.wb-quick-widget.kl-themed :is(.wb-quick-icon, .wb-quick-tools button, .wb-quick-retry, .wb-quick-ball):active:not(.is-dragging) { transform: scale(.95); }
+.wb-quick-widget.kl-themed :is(.wb-quick-icon, .wb-quick-tools button, .wb-quick-retry):focus-visible {
+    outline: 2px solid var(--wb-feature-accent);
+    outline-offset: -2px;
+}
+:is(.wb-quick-widget.kl-themed, .wb-quick-settings.kl-themed) .wb-quick-switch .wb-quick-switch-track {
+    position: relative;
+    flex-direction: row;
+    background: #606060 !important;
+    transition: background-color 155ms ease;
+}
+:is(.wb-quick-widget.kl-themed, .wb-quick-settings.kl-themed) .wb-quick-switch .wb-quick-switch-thumb {
+    position: absolute;
+    inset-inline-start: 3px;
+    transition: transform 155ms cubic-bezier(.2,.8,.2,1);
+}
+:is(.wb-quick-widget.kl-themed, .wb-quick-settings.kl-themed) .wb-quick-switch .wb-quick-switch-state {
+    margin-inline-start: auto;
+}
+:is(.wb-quick-widget.kl-themed, .wb-quick-settings.kl-themed) .wb-quick-switch[aria-checked="true"] .wb-quick-switch-track {
+    flex-direction: row;
+    background: #242424 !important;
+}
+:is(.wb-quick-widget.kl-themed, .wb-quick-settings.kl-themed) .wb-quick-switch[aria-checked="true"] .wb-quick-switch-thumb {
+    transform: translateX(22px);
+}
+:is(.wb-quick-widget.kl-themed, .wb-quick-settings.kl-themed) .wb-quick-switch[aria-checked="true"] .wb-quick-switch-state {
+    margin-inline-end: auto;
+    margin-inline-start: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+    .wb-quick-widget.kl-themed .wb-quick-popover { animation: none; }
+    :is(.wb-quick-widget.kl-themed, .wb-quick-settings.kl-themed) *,
+    .wb-quick-widget.kl-themed :is(.wb-quick-icon, .wb-quick-tools button, .wb-quick-retry, .wb-quick-ball) { transition: none; }
+}

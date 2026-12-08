@@ -1,6 +1,7 @@
 const POSITION_KEY = 'kelaode_worldbook_ball_position';
 const DRAG_THRESHOLD = 6;
 const MENU_GAP = 9;
+const MENU_MIN_ROOM = 200;
 
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
@@ -39,9 +40,12 @@ export function mountWorldbookBall({ widget, ball, menu, shell, composer, closeM
         const openAbove = above >= below;
         menu.style.width = `${menuWidth}px`;
         menu.style.left = `${menuX - x}px`;
-        menu.style.top = openAbove ? 'auto' : `${size + MENU_GAP}px`;
-        menu.style.bottom = openAbove ? `${size + MENU_GAP}px` : 'auto';
-        menu.style.maxHeight = `${Math.min(380, openAbove ? above : below)}px`;
+        const room = openAbove ? above : below;
+        // A dock in the middle of a very short view otherwise leaves neither side usable.
+        const overlay = room < MENU_MIN_ROOM;
+        menu.style.top = overlay ? `${insetY - y}px` : (openAbove ? 'auto' : `${size + MENU_GAP}px`);
+        menu.style.bottom = !overlay && openAbove ? `${size + MENU_GAP}px` : 'auto';
+        menu.style.maxHeight = `${Math.min(380, overlay ? Math.max(0, height - 2 * insetY) : room)}px`;
     }
 
     function refresh() {

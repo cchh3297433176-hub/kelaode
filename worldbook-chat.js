@@ -11,9 +11,25 @@ export function getBookControl(metadata, name) {
 }
 
 export function effectiveWorldbookNames(bound, metadata, available) {
+    // v2.11 stored a combined quick-toggle as "enabled". Retain its injection
+    // decision until the user makes an independent choice; do not rewrite old data.
     const names = new Set(bound);
-    for (const { name, enabled } of chatControls(metadata)) {
+    for (const control of chatControls(metadata)) {
+        const { name } = control;
+        const enabled = typeof control.injectionEnabled === 'boolean' ? control.injectionEnabled : control.enabled;
         if (enabled === false) names.delete(name);
+        if (enabled === true && available?.includes(name)) names.add(name);
+    }
+    return [...names];
+}
+
+export function regexWorldbookNames(bound, metadata, available) {
+    const names = new Set(bound);
+    // A legacy quick activation of an unbound book used to install its regex.
+    // Preserve this older explicit participation. A legacy pause never removes
+    // a bound book's display/send filter, and new injection-only switches never
+    // install or remove a regex.
+    for (const { name, enabled } of chatControls(metadata)) {
         if (enabled === true && available?.includes(name)) names.add(name);
     }
     return [...names];
@@ -27,7 +43,7 @@ export function writeBookControl(context, chatId, name, patch) {
     const current = getBookControl(metadata, name);
     const control = { ...current, ...patch, name };
     const remaining = chatControls(metadata).filter(item => item.name !== name);
-    if (typeof control.enabled === 'boolean' || control.snapshot || Object.keys(control.groupStates ?? {}).length) remaining.push(control);
+    if (typeof control.enabled === 'boolean' || typeof control.injectionEnabled === 'boolean' || control.snapshot || Object.keys(control.groupStates ?? {}).length) remaining.push(control);
     if (remaining.length) metadata[CHAT_KEY] = remaining;
     else delete metadata[CHAT_KEY];
     context.saveMetadataDebounced();

@@ -118,7 +118,7 @@ test('late reads from previous chat never overwrite the new chat, concurrent use
 
 test('failed book load removes old runtime copies without deleting ordinary rules', async () => {
     const { state, sync } = await runtime();
-    await sync(); state.globals = ['missing'];
+    await sync(); state.globals = ['missing']; state.character = { primary: null, additional: [] }; state.chat = null;
     await assert.rejects(sync(), /无法读取/);
     assert.equal(state.settings.regex.length, 1);
     assert.equal(state.settings.regex[0].id, 'user');
@@ -130,14 +130,38 @@ test('persona book participates in reconciliation', async () => {
     assert.equal(state.settings.regex.filter(core.isManaged).length, 2);
 });
 
-test('quick overrides pause and load bundled regexes only in the selected chat', async () => {
+test('legacy unbound quick participation is respected, but neither pause field removes bound regexes', async () => {
     const { state, sync } = await runtime();
     state.metadata = { kelaode_worldbook_controls: [{ name: 'A', enabled: false }, { name: 'B', enabled: true }] };
     await sync();
-    assert.deepEqual(Array.from(state.settings.regex.filter(core.isManaged), rule => rule[core.OWNER_KEY].book), ['B']);
+    assert.deepEqual(Array.from(state.settings.regex.filter(core.isManaged), rule => rule[core.OWNER_KEY].book), ['A', 'B']);
+    state.metadata.kelaode_worldbook_controls = [
+        { name: 'A', enabled: false, injectionEnabled: true },
+        { name: 'B', enabled: true, injectionEnabled: false },
+    ];
+    await sync();
+    assert.deepEqual(Array.from(state.settings.regex.filter(core.isManaged), rule => rule[core.OWNER_KEY].book), ['A', 'B']);
+    state.metadata.kelaode_worldbook_controls = [
+        { name: 'A', injectionEnabled: false },
+        { name: 'B', injectionEnabled: true },
+    ];
+    await sync();
+    assert.deepEqual(Array.from(state.settings.regex.filter(core.isManaged), rule => rule[core.OWNER_KEY].book), ['A']);
     state.metadata = {};
     await sync();
     assert.deepEqual(Array.from(state.settings.regex.filter(core.isManaged), rule => rule[core.OWNER_KEY].book), ['A']);
+});
+
+test('same-chat refresh failure retains still-bound send/display rules', async () => {
+    const { state, sync } = await runtime();
+    await sync();
+    const bound = state.settings.regex.find(core.isManaged);
+    delete state.books.A;
+    await assert.rejects(sync(), /无法读取/);
+    assert.equal(state.settings.regex.find(core.isManaged), bound);
+    state.metadata = {};
+    await assert.rejects(sync(), /无法读取/);
+    assert.equal(state.settings.regex.find(core.isManaged), undefined);
 });
 
 test('pausing linkage clears runtime copies while preserving portable originals', async () => {
