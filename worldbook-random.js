@@ -119,7 +119,7 @@ export function commitWorldbookDraws(entries, context) {
 }
 
 // SillyTavern 1.18 passes request-local entries before it scans for activations.
-export async function applyWorldbookRuntime(lore, context, available, random = Math.random) {
+export async function applyWorldbookRuntime(lore, context, available, random = Math.random, applyLayout, getCurrent) {
     const buckets = [lore.globalLore, lore.characterLore, lore.chatLore, lore.personaLore].filter(Array.isArray);
     const bound = new Set(buckets.flatMap(bucket => bucket.map(entry => entry.world)));
     const { chatId, chatMetadata: metadata } = context;
@@ -131,7 +131,10 @@ export async function applyWorldbookRuntime(lore, context, available, random = M
     for (const bucket of buckets) {
         for (const entry of bucket) if (entry.group && effective.has(entry.world)) toLoad.add(entry.world);
     }
-    if (!toLoad.size && effective.size === bound.size) return;
+    if (!toLoad.size && effective.size === bound.size) {
+        applyLayout?.(buckets, context, available);
+        return;
+    }
     const books = new Map(await Promise.all([...toLoad].map(async name => {
         try {
             return [name, await context.loadWorldInfo(name)];
@@ -141,6 +144,11 @@ export async function applyWorldbookRuntime(lore, context, available, random = M
         }
     })));
 
+    if (getCurrent) {
+        const current = getCurrent();
+        if (current.chatId !== chatId || current.groupId !== context.groupId
+            || current.characterId !== context.characterId || current.chatMetadata !== metadata) return;
+    }
     const prepared = buckets.map(bucket => bucket.filter(entry => effective.has(entry.world)));
     const chatEntries = prepared[buckets.indexOf(lore.chatLore)];
     for (const [name, book] of books) {
@@ -159,6 +167,9 @@ export async function applyWorldbookRuntime(lore, context, available, random = M
             });
         }
     }
+    // Request-local layout overlays run before explicit old entry snapshots
+    // and group states (which therefore retain priority for enable/disable).
+    applyLayout?.(prepared, context, available);
     for (const bucket of prepared) {
         for (let i = 0; i < bucket.length; i++) {
             const entry = bucket[i];
@@ -167,9 +178,13 @@ export async function applyWorldbookRuntime(lore, context, available, random = M
                 const disable = snapshotEntryDisabled(controls.snapshot, entry, controls.groupStates);
                 if (disable !== Boolean(entry.disable)) bucket[i] = { ...entry, disable };
             }
+        }
+    }
+    for (const bucket of prepared) {
+        for (const entry of bucket) {
             if (!entry.group) continue;
             if (!byBook.has(entry.world)) byBook.set(entry.world, []);
-            byBook.get(entry.world).push(bucket[i]);
+            byBook.get(entry.world).push(entry);
         }
     }
 
