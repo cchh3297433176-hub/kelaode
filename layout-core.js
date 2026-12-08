@@ -23,12 +23,16 @@ function triggerList(value) { return Array.isArray(value) ? value.filter(x => ty
 
 /**
  * Scope to the entry's underlying text and triggers, not display name or mutable
- * layout. Avoid applying a saved row to a different entry reusing the same UID.
- * A rename of the title alone is safe; editing its text deliberately invalidates
+ * layout. Empty rows use title as a last-resort guard. Avoid applying a saved
+ * row to a different entry reusing the same UID. Populated rows allow title
+ * changes; editing the content or triggers deliberately invalidates
  * the saved row. This non-cryptographic guard is only for identity compatibility.
  */
 export function fingerprintEntry(entry) {
-    const identity = JSON.stringify([str(entry?.content), triggerList(entry?.key), triggerList(entry?.keysecondary)]);
+    const content = str(entry?.content);
+    const key = triggerList(entry?.key), secondary = triggerList(entry?.keysecondary);
+    const weak = !content.trim() && !key.some(x => x.trim()) && !secondary.some(x => x.trim());
+    const identity = JSON.stringify([content, key, secondary, weak ? str(entry?.comment) : '']);
     let a = 2166136261, b = 0x9747b28c;
     for (let i = 0; i < identity.length; i++) {
         const unit = identity.charCodeAt(i);
@@ -207,19 +211,19 @@ export function createLayoutDraft(rows) {
         // No integer gap (frequent with model-generated repeated orders). Only
         // rewrite the unlocked run between the nearest locked rows, not the book.
         let left = index, right = index;
-        while (left > 0 && !rest[left - 1].locked) left--;
-        while (right < rest.length && !rest[right].locked) right++;
+        while (left > 0 && !rest[left - 1].locked && !rest[left - 1].random) left--;
+        while (right < rest.length && !rest[right].locked && !rest[right].random) right++;
         const sequence = [...rest.slice(left, index), ...updated, ...rest.slice(index, right)];
         const numbers = chooseOrders(sequence.length,
             left ? sign * rest[left - 1].order : undefined,
             right < rest.length ? sign * rest[right].order : undefined, 10);
-        if (!numbers) throw new Error('两侧锁定条目之间没有可用顺序，请移动到其他位置或解锁');
+        if (!numbers) throw new Error('相邻锁定条目或随机组之间没有可用顺序，请改换位置');
         return commit(sequence.map((row, i) => ({ ...row, order: sign * numbers[i] || 0 })));
     }
     function organize(ids, { step = 10 } = {}) {
         if (boundedInteger(step, null, 1, 1000) === null) throw new RangeError('顺序间隔必须在 1–1000 之间');
         const selection = ids === undefined
-            ? [...current.values()].filter(row => !row.locked)
+            ? [...current.values()].filter(row => !row.locked && !row.random)
             : demand(ids);
         const selected = new Set(selection.map(row => row.id));
         const groups = bucket(sortLayoutRows([...current.values()]), lane);

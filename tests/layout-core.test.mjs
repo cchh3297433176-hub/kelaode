@@ -147,3 +147,16 @@ test('dropping on the row already next in its lane does not unnecessarily renumb
     assert.equal(d.move(a.id, { beforeId:b.id }), false);
     assert.equal(d.dirty, false);
 });
+
+test('title is a last-resort UID-reuse guard for empty entries', () => {
+    assert.notEqual(fingerprintEntry({ comment: 'Blank A' }), fingerprintEntry({ comment: 'Blank B' }));
+});
+
+test('default automatic order cleanup leaves managed random entries untouched', () => {
+    const random = row('random', { order: 50 }, { random: true });
+    const x = row('x', { order: 50 }), y = row('y', { order: 50 });
+    const draft = createLayoutDraft([random, x, y]);
+    draft.organize();
+    assert.equal(draft.rows.find(r => r.id === random.id).order, 50);
+    assert.deepEqual(names(draft.changes()), ['x', 'y']);
+});
