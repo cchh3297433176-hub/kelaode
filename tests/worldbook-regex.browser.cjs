@@ -30,7 +30,7 @@ const assert = require('assert/strict');
     const file=root+path.slice(prefix.length);
     if(fs.existsSync(file))return route.fulfill({contentType:file.endsWith('.css')?'text/css':'text/javascript',body:fs.readFileSync(file)});
    }
-   await route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="${prefix}style.css"><link rel="stylesheet" href="${prefix}worldbook-quick.css"><style>body{background:#f7f5f2;color:#333;font-family:sans-serif;padding:14px;--SmartThemeBodyColor:#333;--SmartThemeBlurTintColor:#fff;--SmartThemeBorderColor:#ddd} .menu_button{padding:7px 10px;border:1px solid #ddd;border-radius:6px;background:white;color:inherit}button,input{font:inherit}</style><div id="regex_container"><div class="regex_settings"><div class="inline-drawer"><button id="native-toggle" onclick="document.querySelector('.inline-drawer-content').hidden=!document.querySelector('.inline-drawer-content').hidden">正则</button><div class="inline-drawer-content"><h4>全局正则</h4><div id="saved_regex_scripts"><div id="ordinary">普通全局正则</div></div></div></div></div></div><script>window.fixture={active:['娱乐圈'],books:{},events:{},settings:{regex:[{id:'ordinary',scriptName:'普通全局正则',findRegex:'/abc/g',replaceString:'xyz',placement:[2]}]},context:{getRequestHeaders:()=>({}),chat:[],characters:[],loadWorldInfo:async name=>structuredClone(window.fixture.books[name]),saveSettingsDebounced:()=>{},saveWorldInfo:async(name,data)=>{window.fixture.books[name]=structuredClone(data)}}};window.toastr={error:(...args)=>console.error(...args),warning:console.warn};window.confirm=()=>true;</script>`});
+   await route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="${prefix}style.css"><style>body{background:#f7f5f2;color:#333;font-family:sans-serif;padding:14px;--SmartThemeBodyColor:#333;--SmartThemeBlurTintColor:#fff;--SmartThemeBorderColor:#ddd} .menu_button{padding:7px 10px;border:1px solid #ddd;border-radius:6px;background:white;color:inherit}button,input{font:inherit}</style><div id="regex_container"><div class="regex_settings"><div class="inline-drawer"><button id="native-toggle" onclick="document.querySelector('.inline-drawer-content').hidden=!document.querySelector('.inline-drawer-content').hidden">正则</button><div class="inline-drawer-content"><h4>全局正则</h4><div id="saved_regex_scripts"><div id="ordinary">普通全局正则</div></div></div></div></div></div><script>window.fixture={active:['娱乐圈'],books:{},events:{},settings:{regex:[{id:'ordinary',scriptName:'普通全局正则',findRegex:'/abc/g',replaceString:'xyz',placement:[2]}]},context:{getRequestHeaders:()=>({}),chat:[],characters:[],loadWorldInfo:async name=>structuredClone(window.fixture.books[name]),saveSettingsDebounced:()=>{},saveWorldInfo:async(name,data)=>{window.fixture.books[name]=structuredClone(data)}}};window.toastr={error:(...args)=>console.error(...args),warning:console.warn};window.confirm=()=>true;</script>`});
  });
  await page.goto('http://wbr.test/');
  await page.evaluate(async prefix=>{
@@ -222,8 +222,17 @@ const assert = require('assert/strict');
   fixture.context.characters=[{data:{extensions:{world:'其他角色主书'}}}];
   fixture.metadata={[longName]:{tags:['日常']},'小剧场':{tags:['剧场']},'当前主书':{tags:['日常']}};
   fixture.settings.kelaode_worldbook_quick={pins:Object.keys(fixture.books)};
-  fixture.settings.kelaode_worldbook_regex_enabled=false;
+  fixture.settings.kelaode_worldbook_regex_enabled=true;
   Object.assign(fixture.context,{chatId:'quick-test',chatMetadata:{},saveMetadataDebounced(){}});
+  const core=await import(prefix+'worldbook-regex-core.js');
+  fixture.books[longName]=core.writeBundle(fixture.books[longName],[
+   {id:'show-key',scriptName:'显示正则',findRegex:'x',replaceString:'',placement:[2],markdownOnly:true},
+   {id:'send-key',scriptName:'发送过滤',findRegex:'x',replaceString:'',placement:[2],promptOnly:true},
+  ]);
+  await (await import(prefix+'worldbook-regex.js')).synchronize();
+  const realLoad=fixture.context.loadWorldInfo;
+  fixture.quickReads=0;
+  fixture.context.loadWorldInfo=async name=>{fixture.quickReads++;return realLoad(name);};
   const shell=document.createElement('div');
   shell.id='sheld';
   shell.style.cssText='position:relative;width:100%;height:540px';
@@ -243,8 +252,20 @@ const assert = require('assert/strict');
  assert.equal(await quick.getByRole('switch').count(),2);
  assert.equal(await toggle.getAttribute('aria-checked'),'true');
  assert.equal(await toggle.textContent(),'开');
+ assert.equal(await quick.getByText('正则运行中',{exact:true}).count(),1);
+ const regexBefore=await page.evaluate(()=>fixture.settings.regex);
+ assert.ok(regexBefore.some(rule=>rule.markdownOnly));
+ assert.ok(regexBefore.some(rule=>rule.promptOnly));
+ assert.equal(await page.evaluate(()=>fixture.quickReads),0,'opening shortcuts must not fetch any book body');
+ if (process.env.WBR_QUICK_SCREENSHOTS) {
+   fs.mkdirSync(process.env.WBR_QUICK_SCREENSHOTS,{recursive:true});
+   await page.screenshot({path:require('path').join(process.env.WBR_QUICK_SCREENSHOTS,'quick-light.png'),animations:'disabled'});
+   await page.locator('.wb-quick-widget').evaluate(el=>el.dataset.klTheme='dark');
+   await page.screenshot({path:require('path').join(process.env.WBR_QUICK_SCREENSHOTS,'quick-dark.png'),animations:'disabled'});
+   await page.locator('.wb-quick-widget').evaluate(el=>el.dataset.klTheme='light');
+ }
  const track=toggle.locator('.wb-quick-switch-track');
- assert.equal(await track.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(36, 36, 36)');
+ assert.equal(await track.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(38, 38, 36)');
  assert.equal(await track.evaluate(el=>getComputedStyle(el).flexDirection),'row');
  const snapshot=quick.getByRole('button',{name:longName+'的条目快照'});
  const rects=await Promise.all([quick.boundingBox(),toggle.boundingBox(),snapshot.boundingBox()]);
@@ -254,6 +275,8 @@ const assert = require('assert/strict');
  await toggle.click();
  assert.equal(await toggle.getAttribute('aria-checked'),'false');
  assert.equal(await toggle.textContent(),'关');
+ assert.deepEqual(await page.evaluate(()=>fixture.settings.regex),regexBefore,'injection pause leaves display and send regexes unchanged');
+ assert.equal(await page.evaluate(()=>fixture.quickReads),0,'injection pause does not re-fetch or refresh regexes');
  assert.equal(await track.evaluate(el=>getComputedStyle(el).flexDirection),'row');
  await quick.getByRole('combobox',{name:'按标签筛选'}).selectOption('日常');
  assert.equal(await quick.getByRole('switch').count(),1);

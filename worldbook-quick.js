@@ -6,14 +6,14 @@ import { getBoundWorldbooks, getWorldbookRegexStatus } from './worldbook-regex.j
 import { openWorldbookSnapshots } from './worldbook-snapshots.js';
 import { mountWorldbookBall } from './worldbook-ball.js';
 import { STATE } from './state.js';
+import { applyKelaodeTheme, wbIcon } from './worldbook-theme.js';
 
-const icon = (path, extra = '') => `<svg ${extra} aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
 const icons = {
-    book: icon('M12 7c-3-2.7-6-3-9-2v14c3-1 6-.7 9 2 3-2.7 6-3 9-2V5c-3-1-6-.7-9 2Zm0 0v14', 'data-ball-default'),
-    snapshots: icon('m3 9 9-5 9 5-9 5-9-5Zm0 4 9 5 9-5M3 17l9 5 9-5'),
-    layout: icon('M4 5h16M4 12h16M4 19h16M8 3v4m8 3v4m-6 3v4'),
-    settings: icon('M4 7h16M4 17h16M8 4v6m8 4v6'),
-    close: icon('m6 6 12 12M18 6 6 18'),
+    book: wbIcon('book').replace('<svg ', '<svg data-ball-default '),
+    snapshots: wbIcon('layers'),
+    layout: wbIcon('sliders'),
+    settings: wbIcon('gear'),
+    close: wbIcon('close'),
 };
 const regexLabel = { on: '正则运行中', off: '配套正则已停用', none: '无运行中的配套正则' };
 
@@ -220,6 +220,7 @@ function renderBookRows(list, names, bookCount, effective, chatId, metadata) {
         const title = document.createElement('span');
         title.className = 'wb-quick-name';
         title.textContent = name;
+        title.title = name;
         const details = document.createElement('div');
         details.className = 'wb-quick-details';
         const status = document.createElement('small');
@@ -299,6 +300,7 @@ export function initWorldbookQuick() {
     };
     ball.onclick = () => {
         if (!menu.hidden) return closeMenu();
+        applyKelaodeTheme(widget);
         filters.reset();
         filters.element.hidden = true;
         menu.querySelector('[data-quick-list]').textContent = '正在读取…';
@@ -318,6 +320,7 @@ export function initWorldbookQuick() {
     widget.querySelector('[data-layout]').onclick = () => openLayout('editor');
     widget.querySelector('[data-layout-snapshots]').onclick = () => openLayout('snapshots');
     shell.append(widget);
+    applyKelaodeTheme(widget);
     refreshBallPosition = mountWorldbookBall({ widget, ball, menu, shell, composer, closeMenu });
     document.addEventListener('pointerdown', event => { if (!widget.contains(event.target)) closeMenu(); });
     document.addEventListener('keydown', event => {
@@ -448,6 +451,7 @@ export async function openWorldbookQuickSettings() {
     dialog.addEventListener('close', () => dialog.remove(), { once: true });
     renderPins();
     document.body.append(dialog);
+    applyKelaodeTheme(dialog);
     dialog.showModal();
     refreshAppearance();
 }
