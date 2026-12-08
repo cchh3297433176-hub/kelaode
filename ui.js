@@ -9,6 +9,7 @@ import { mountRegexManager } from './worldbook-regex.js';
 import { diceIcon, openRandomGroups } from './worldbook-random.js';
 import { openWorldbookQuickSettings, worldbookQuickSummary } from './worldbook-quick.js';
 import { openWorldbookSnapshots } from './worldbook-snapshots.js';
+import { wbIcon, resolveKelaodeTheme } from './worldbook-theme.js';
 
 export const UI = {
     // 防抖辅助函数
@@ -104,17 +105,16 @@ export const UI = {
             <div class="wb-header-bar">
                 <div class="wb-tabs">
                     <div class="wb-tab-glider"></div>
-                    <div class="wb-tab active" data-tab="editor"><i class="fa-solid fa-pen-to-square"></i> 编辑世界书</div>
-                    <div class="wb-tab" data-tab="binding"><i class="fa-solid fa-link"></i> 绑定世界书</div>
-                    <div class="wb-tab" data-tab="manage"><i class="fa-solid fa-list-check"></i> 管理世界书</div>
+                    <button type="button" class="wb-tab active" data-tab="editor">${wbIcon('book')}<span>编辑</span></button>
+                    <button type="button" class="wb-tab" data-tab="binding">${wbIcon('link')}<span>绑定</span></button>
+                    <button type="button" class="wb-tab" data-tab="manage">${wbIcon('layers')}<span>管理</span></button>
                 </div>
-                <div id="wb-close" class="wb-header-close" title="关闭"><i class="fa-solid fa-xmark"></i></div>
+                <button type="button" id="btn-wb-layout" class="kl-layout-entry">${wbIcon('sliders')}<span>注入布局</span></button>
+                <button type="button" id="wb-close" class="wb-header-close" aria-label="关闭世界书管理器">${wbIcon('close')}</button>
             </div>
 
             <div class="wb-content">
-                <div id="wb-loading-layer" style="position:absolute;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.5);z-index:100;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(2px);">
-                    <div style="font-size:2em;color:#fff"><i class="fa-solid fa-circle-notch fa-spin"></i></div>
-                </div>
+                <div id="wb-loading-layer" class="kl-loading" role="status">正在读取世界书…</div>
                 
                 <!-- 视图 1: 编辑器 -->
                 <div id="wb-view-editor" class="wb-view-section">
@@ -188,7 +188,7 @@ export const UI = {
                 <div id="wb-view-manage" class="wb-view-section wb-hidden">
                     <div class="wb-manage-container">
                         <div class="wb-tool-bar" style="flex-wrap: nowrap; gap: 10px; align-items: center; justify-content: flex-start;">
-                            <input class="wb-input-dark" id="wb-manage-search" style="flex:1; min-width:100px; border-radius:15px;padding-left:15px" placeholder="🔍 搜索世界书...">
+                            <input class="wb-input-dark" id="wb-manage-search" style="flex:1; min-width:100px; border-radius:15px;padding-left:15px" placeholder="搜索世界书…">
                             <div class="wb-manage-tabs" id="wb-manage-mode-tabs">
                                 <div class="wb-m-tab-glider"></div>
                                 <div class="wb-m-tab ${STATE.manageTab === 'worldbook' ? 'active' : ''}" data-tab="worldbook">世界书</div>
@@ -211,7 +211,7 @@ export const UI = {
         // ESC 快捷键：优先关闭子弹窗，如果没有子弹窗则关闭主面板
         const escHandler = (e) => {
             if (e.key === 'Escape') {
-                if (document.querySelector('.wb-random-dialog[open], .wb-feature-dialog[open]')) return;
+                if (document.querySelector('.wb-random-dialog[open], .wb-feature-dialog[open], .kl-layout-dialog[open], .kl-layout-shell')) return;
                 // 检查是否有子弹窗（模态框、弹窗、下拉菜单等）
                 const subOverlays = document.querySelectorAll('.wb-modal-overlay:not(.wb-main-panel-overlay), .wb-sort-modal-overlay, #wb-content-popup-overlay, #wb-active-dropdown, #wb-gr-tag-menu-overlay');
                 const openDropdowns = document.querySelectorAll('.wb-menu-dropdown.show, .wb-gr-dropdown.show');
@@ -224,7 +224,7 @@ export const UI = {
                     // 没有子弹窗，关闭主面板
                     const mainPanel = document.getElementById(CONFIG.id);
                     if (mainPanel) {
-                        Actions.flushPendingSave().then(() => mainPanel.remove());
+                        $('#wb-close').click();
                     }
                 }
             }
@@ -232,11 +232,20 @@ export const UI = {
         document.addEventListener('keydown', escHandler);
 
         $('#wb-close').onclick = async () => {
-            document.removeEventListener('keydown', escHandler);
-            await Actions.flushPendingSave();
-            panel.remove();
+            try {
+                await Actions.flushPendingSave();
+                document.removeEventListener('keydown', escHandler);
+                panel.remove();
+                document.body.classList.remove('kl-legacy-dark', 'kl-legacy-light');
+            } catch { toastr.error('世界书保存失败，请重试后关闭'); }
         };
         $$('.wb-tab').forEach(el => el.onclick = () => Actions.switchView(el.dataset.tab));
+        $('#btn-wb-layout').onclick = async () => {
+            try {
+                await Actions.flushPendingSave();
+                if (panel.isConnected) document.dispatchEvent(new CustomEvent('kelaode:open-layout'));
+            } catch { toastr.error('当前条目尚未保存，请先重试'); }
+        };
         $('#wb-book-selector').addEventListener('change', (e) => Actions.loadBook(e.target.value));
         $$('.wb-editor-switch button').forEach(button => button.addEventListener('click', async () => {
             try { await Actions.flushPendingSave(); await this.switchEditorMode(button.dataset.editorMode); }
@@ -296,7 +305,7 @@ export const UI = {
         $('#btn-sort-priority').onclick = () => Actions.sortByPriority();
         $('#btn-wb-menu-theme').onclick = () => Actions.switchTheme();
 
-        const savedTheme = localStorage.getItem(THEME_KEY) || 'light';
+        const savedTheme = resolveKelaodeTheme();
         Actions.applyTheme(savedTheme);
 
         // 同步筛选按钮的显示状态（面板重新打开时保持上次的筛选选择）
@@ -1817,7 +1826,7 @@ export const UI = {
         document.body.appendChild(overlay);
 
         const bodyEl = overlay.querySelector('#wb-sort-body');
-        const isDark = () => document.body.getAttribute('data-theme') === 'dark';
+        const isDark = () => document.body.classList.contains('kl-legacy-dark');
         const getBg = (i) => isDark() ? `hsl(${(i * 137.5) % 360}, 20%, 18%)` : `hsl(${(i * 137.5) % 360}, 70%, 95%)`;
         const getBdr = (i) => isDark() ? `hsl(${(i * 137.5) % 360}, 40%, 28%)` : `hsl(${(i * 137.5) % 360}, 60%, 80%)`;
         const getTxt = (i) => isDark() ? `hsl(${(i * 137.5) % 360}, 80%, 85%)` : `hsl(${(i * 137.5) % 360}, 80%, 30%)`;
@@ -2061,7 +2070,7 @@ export const UI = {
             let rankHtmlItems = '';
             rankList.forEach(item => {
                 const percent = totalTokens > 0 ? (item.tokens / totalTokens * 100).toFixed(1) : 0;
-                const isDark = document.body.getAttribute('data-theme') === 'dark';
+                const isDark = document.body.classList.contains('kl-legacy-dark');
                 let barColor, trackColor;
                 if (isDark) {
                     barColor = item.isBlue ? 'rgba(59, 130, 246, 0.25)' : 'rgba(34, 197, 94, 0.25)';
@@ -2865,7 +2874,7 @@ export const UI = {
                     </div>
                     <div style="display:flex; flex-direction:column; gap:10px;">
                         <div style="position:relative;">
-                            <input type="text" id="custom-search-input" placeholder="🔍 搜索世界书..." style="width:100%; padding:8px 15px; padding-left:15px; border-radius:15px; border:1px solid var(--SmartThemeBorderColor, gray); background:rgba(0,0,0,0.2); color:inherit;">
+                            <input type="text" id="custom-search-input" placeholder="搜索世界书…" style="width:100%; padding:8px 15px; padding-left:15px; border-radius:15px; border:1px solid var(--SmartThemeBorderColor, gray); background:rgba(0,0,0,0.2); color:inherit;">
                         </div>
                         <label style="display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--SmartThemeBodyColor, #d1d5db); font-size:0.9em;">
                             <input type="checkbox" id="custom-filter-primary" ${filterPrimary ? 'checked' : ''}> 过滤掉主要世界书

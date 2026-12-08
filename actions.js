@@ -10,6 +10,8 @@ import { logger } from './logger.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
 import { confirmBookUpdate, pickUpdateBook, requestRegexSync, saveBookChecked, updateBook } from './worldbook-regex.js';
 
+import { applyKelaodeTheme, resolveKelaodeTheme } from './worldbook-theme.js';
+
 export const Actions = {
     async flushPendingSave() {
         if (STATE.debouncer) {
@@ -310,21 +312,19 @@ export const Actions = {
         }
     },
     
-    applyTheme(theme) {
-      const themeBtn = document.getElementById('btn-wb-menu-theme-toggle');
-      if (theme === 'light') {
-          themeBtn.classList.replace('fa-moon', 'fa-sun');
-          document.body.setAttribute('data-theme', 'light');
-      } else {
-          themeBtn.classList.replace('fa-sun', 'fa-moon');
-          document.body.setAttribute('data-theme', 'dark');
-      }
+    applyTheme(theme = resolveKelaodeTheme()) {
+        applyKelaodeTheme(document.getElementById(CONFIG.id), theme);
+        document.body.classList.toggle('kl-legacy-light', theme === 'light');
+        document.body.classList.toggle('kl-legacy-dark', theme === 'dark');
+        const icon = document.getElementById('btn-wb-menu-theme-toggle');
+        icon?.classList.toggle('fa-sun', theme === 'light');
+        icon?.classList.toggle('fa-moon', theme === 'dark');
     },
 
     switchTheme() {
-      const currentTheme = localStorage.getItem(THEME_KEY) === 'light' ? 'dark' : 'light';
-      this.applyTheme(currentTheme);
-      localStorage.setItem(THEME_KEY, currentTheme);
+        const theme = resolveKelaodeTheme() === 'light' ? 'dark' : 'light';
+        localStorage.setItem(THEME_KEY, theme);
+        this.applyTheme(theme);
     },
 
     async savePrimaryBinding(name, expectedAvatar) {
