@@ -608,6 +608,13 @@ export async function openLayoutEditor({ view = 'layout', adapter = null } = {})
                 const state=result?.status;
                 body.append(el('p','klu-empty',state==='pending'||state==='unknown'?'本轮没有可验证的激活事件。可能没有条目激活，或流程尚未完成。':'当前聊天还没有记录到实际激活。'));
             }
+            if (result?.budget && Number.isSafeInteger(result.budget.limit)) {
+                const budget = result.budget;
+                body.append(el('p', budget.overflowed ? 'klu-budget klu-notice' : 'klu-budget klu-subtle',
+                    budget.overflowed
+                        ? '酒馆本轮扫描已达到世界书预算上限（' + budget.limit + ' token），有候选条目因预算未进入激活。'
+                        : '本轮激活对应的原生世界书扫描未触发预算截断（预算 ' + budget.limit + ' token）。'));
+            }
             if(result?.outgoing) {
                 const outgoing=result.outgoing;
                 const section=el('details','klu-report-group');
@@ -672,7 +679,7 @@ export async function openLayoutEditor({ view = 'layout', adapter = null } = {})
             if(groups.length>30) section.append(el('p','klu-subtle','另有 '+(groups.length-30)+' 组未展开；可在布局中筛选后逐项查看。'));
             panel.append(section);
         }
-        panel.append(el('p','klu-notice','Token 为估算。无法可靠得知预算是否截断，也不会因条目未触发就标记为异常。'));
+        panel.append(el('p','klu-notice','区域 Token 为估算。能核对到原生扫描时，预算结果显示在「本轮激活」；未触发不等于异常。'));
         scroll.append(panel);
     }
     function prepareOrganize(ids) {

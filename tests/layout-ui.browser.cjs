@@ -27,7 +27,7 @@ window.fixture={
  adapter:{
   isCurrent:s=>s.chat===chat,
   load:async()=>{window.fixture.reads++;if(window.fixture.rejectLoad)throw new Error('加载失败 · 测试');return {rows:structuredClone(active),snapshots:structuredClone(saved),selected:{...selected},scope:{global:'global',character:'char',chat:'chat'+chat},chat,recoverable:false};},
-  recent:()=>({status:'activated',at:Date.now(),finalAvailable:false,outgoing:{count:2,messages:[{index:0,role:'system',match:{title:'码头的三种天气（随机组）',book:'夜港人物集'}},{index:1,role:'user'}]},entries:[{title:'码头的三种天气（随机组）',book:'夜港人物集',position:4,depth:8,order:45,role:2}]}),
+  recent:()=>({status:'activated',at:Date.now(),finalAvailable:false,budget:{limit:140,overflowed:true},outgoing:{count:2,messages:[{index:0,role:'system',match:{title:'码头的三种天气（随机组）',book:'夜港人物集'}},{index:1,role:'user'}]},entries:[{title:'码头的三种天气（随机组）',book:'夜港人物集',position:4,depth:8,order:45,role:2}]}),
   saveDraft:async(s,rows,{scope})=>{ if(window.fixture.reject) throw new Error('保存失败 · 测试');window.fixture.writes++;active=structuredClone(rows);selected[scope]='@custom'; },
   createSnapshot:async(s,{name,scope,rows})=>{ saved.push({id:String(++snapId),name,scope,rows:structuredClone(rows),updatedAt:Date.now()});},
   selectSnapshot:async(s,id,scope)=>{const e=saved.find(x=>x.id===id);active=structuredClone(e.rows);selected[scope]=id;},
@@ -90,7 +90,8 @@ document.querySelector('#open').onclick=()=>window.fixture.open();
  await maint.locator('.klu-row-title').tap();
  await jab('本轮激活').tap();
  assert.match(await page.locator('.klu-recent-row').first().textContent(),/随机组/);
- assert.match(await page.locator('.klu-notice').textContent(),/最终请求不可核实/);
+ assert.match(await page.locator('.klu-notice').first().textContent(),/最终请求不可核实/);
+ assert.match(await page.locator('.klu-budget').textContent(),/达到世界书预算上限（140 token）/);
  await page.getByText('发送钩子捕捉到 2 条消息').tap();
  assert.equal(await page.getByText('没有唯一的整段匹配').count(),1);
  await jab('布局').tap();
