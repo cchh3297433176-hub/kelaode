@@ -127,3 +127,16 @@ test('runtime uses shared context, does not modify original raw book, and aborts
     assert.equal(stale.globalLore[0].disable,false);
     assert.notEqual(f.context().chatMetadata,metadata);
 });
+
+test('native budget correlates by real entry references and is not exposed for dry/uncertain scans',async()=>{
+    const f=await fixture(), m=f.module, ctx=f.context();
+    m.beginLayoutGeneration(ctx,'normal',{},false);
+    const entry={...f.source,world:'fixture'};
+    m.recordLayoutScan({activated:{entries:new Map([['fixture.4',entry]])},budget:{current:120,overflowed:true}},ctx);
+    assert.equal(m.readRecentLayoutActivation(ctx).budget,null);
+    m.recordLayoutActivation([{...entry}],ctx);
+    assert.equal(m.readRecentLayoutActivation(ctx).budget,null);
+    m.recordLayoutActivation([entry],ctx);
+    assert.equal(m.readRecentLayoutActivation(ctx).budget.limit,120);
+    assert.equal(m.readRecentLayoutActivation(ctx).budget.overflowed,true);
+});

@@ -225,7 +225,7 @@ export function beginLayoutGeneration(context, _type, _options, dryRun = false) 
     observation = {
         chatId: context.chatId, scope: layoutScope(context), metadata: context.chatMetadata,
         at: Date.now(), status: ambiguous ? 'unknown' : 'pending', ambiguous,
-        entries: [], hashes: new Map(), lengths: new Set(), outgoing: null,
+        entries: [], hashes: new Map(), lengths: new Set(), outgoing: null, budget: null, scanBudget: new WeakMap(),
     };
 }
 
@@ -233,6 +233,21 @@ export function finishLayoutGeneration(context) {
     generationRunning = false;
     if (contextMatches(observation, context) && observation.status === 'pending') observation.status = 'unknown';
     if (observation) { observation.hashes.clear(); observation.lengths.clear(); }
+}
+
+/** SCAN_DONE also fires during dry runs, so never publish it on its own.
+ * The native non-dry activation event returns the exact same entry objects. */
+export function recordLayoutScan(payload, context) {
+    if (!generationRunning || !contextMatches(observation, context) || observation.ambiguous) return;
+    const map = payload?.activated?.entries;
+    const budget = payload?.budget;
+    if (!map || typeof map.values !== 'function' || !Number.isSafeInteger(budget?.current)
+        || budget.current < 0 || typeof budget.overflowed !== 'boolean') return;
+    let count = 0;
+    for (const entry of map.values()) {
+        if (entry && typeof entry === 'object') observation.scanBudget.set(entry, budget);
+        if (++count === OBSERVATION_LIMIT) break;
+    }
 }
 
 export function recordLayoutActivation(entries, context) {
@@ -243,6 +258,10 @@ export function recordLayoutActivation(entries, context) {
     }
     observation.status = entries.length ? 'activated' : 'unknown';
     observation.totalEntries = entries.length;
+    const sample = entries.slice(0, OBSERVATION_LIMIT);
+    const scan = sample.length ? observation.scanBudget.get(sample[0]) : null;
+    observation.budget = scan && sample.every(entry => observation.scanBudget.get(entry) === scan)
+        ? { limit: scan.current, overflowed: scan.overflowed } : null;
     observation.entries = entries.slice(0, OBSERVATION_LIMIT).map(entry => {
         const row = createLayoutRow(String(entry.world || '未标记世界书'), String(entry.uid ?? '?'), entry);
         return { book: row.book, uid: row.uid, title: row.title, position: row.position,
@@ -287,6 +306,6 @@ export function recordLayoutOutgoing(payload, context) {
 
 export function readRecentLayoutActivation(context = getContext()) {
     if (!contextMatches(observation, context)) return { status: 'none', entries: [], at: null, finalAvailable: false, outgoing: null };
-    const { status, entries, at, totalEntries, outgoing } = observation;
-    return { status, entries, at, totalEntries, finalAvailable: false, outgoing };
+    const { status, entries, at, totalEntries, outgoing, budget } = observation;
+    return { status, entries, at, totalEntries, finalAvailable: false, outgoing, budget };
 }
