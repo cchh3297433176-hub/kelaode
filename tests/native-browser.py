@@ -72,6 +72,11 @@ with sync_playwright() as p:
               return (await response.json()).entries[0].order;
             }""")
             assert actual==original_order,'non-destructive layout must leave source unchanged'
+            effective=page.evaluate("""async () => {
+              const wi=await import('/scripts/world-info.js');
+              return (await wi.getSortedEntries()).find(e=>e.world==='Fixture A' && Number(e.uid)===0)?.order;
+            }""")
+            assert effective==original_order+11,'native scan must see the request-local overlay'
         # Escape closes the layout without dismissing the parent editor.
         page.keyboard.press('Escape')
         dialog.wait_for(state='hidden')
