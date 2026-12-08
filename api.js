@@ -431,16 +431,21 @@ export const API = {
         await getContext().updateWorldInfoList();
     },
     async deleteWorldbook(name) {
-        await fetch('/api/worldinfo/delete', {
+        const response = await fetch('/api/worldinfo/delete', {
             method: 'POST',
             headers: getContext().getRequestHeaders(),
             body: JSON.stringify({ name }),
         });
+        if (!response.ok) throw new Error('删除世界书失败（HTTP ' + response.status + '）');
         await getContext().updateWorldInfoList();
         invalidateBoundBooksCache();
     },
     async renameWorldbook(oldName, newName) {
-        const data = await getContext().loadWorldInfo(oldName);
+        if (!newName || world_names.includes(newName)) throw new Error('新书名为空或已存在');
+        const originalContext = getContext();
+        const originalAvatar = originalContext.characters[originalContext.characterId]?.avatar;
+        const originalChat = originalContext.chatId;
+        const data = await originalContext.loadWorldInfo(oldName);
         if (data) {
             // Show loading overlay
             const loader = document.createElement('div');
@@ -454,19 +459,20 @@ export const API = {
             document.body.appendChild(loader);
 
             try {
-                await getContext().saveWorldInfo(newName, data, true);
-
+                const { saveBookChecked } = await import('./worldbook-regex.js');
+                await saveBookChecked(newName, data);
                 const context = getContext();
+                const verification = await fetch('/api/worldinfo/get', {
+                    method: 'POST', headers: context.getRequestHeaders(),
+                    body: JSON.stringify({ name: newName }),
+                });
+                if (!verification.ok || JSON.stringify(await verification.json()) !== JSON.stringify(data)) {
+                    throw new Error('新书未通过读回核对，已保留原书');
+                }
 
-                // Migrate current character's primary binding if set
-                const { primary } = await this.getCharBindings();
-                if (primary === oldName) {
-                    const charId = context.characterId;
-                    if (charId != null && context.characters[charId]) {
-                        context.characters[charId].data.extensions = context.characters[charId].data.extensions || {};
-                        context.characters[charId].data.extensions.world = newName;
-                        if (context.saveCharacterDebounced) context.saveCharacterDebounced();
-                    }
+                // Do not rebind a different card if the user switched while copying.
+                if (originalAvatar && originalContext.characters[originalContext.characterId]?.data?.extensions?.world === oldName) {
+                    await charUpdatePrimaryWorld(newName, originalAvatar);
                 }
 
                 // Migrate auxiliary bindings globally (all characters)
@@ -496,7 +502,7 @@ export const API = {
                 }
 
                 // Migrate chat binding
-                if (context.chatMetadata?.world_info === oldName) {
+                if (context.chatId === originalChat && context.chatMetadata === originalContext.chatMetadata && context.chatMetadata?.world_info === oldName) {
                     context.chatMetadata.world_info = newName;
                     context.saveMetadataDebounced();
                 }
@@ -508,6 +514,14 @@ export const API = {
                 }
                 await this.deleteWorldbook(oldName);
                 invalidateBoundBooksCache();
+                try {
+                    const [{ relinkLayoutBook }, { persistLayoutRelink }] = await Promise.all([
+                        import('./layout-store.js'), import('./layout-runtime.js'),
+                    ]);
+                    await persistLayoutRelink(settings => relinkLayoutBook(settings, oldName, newName, data));
+                } catch {
+                    logger.warn('世界书已重命名，但布局身份重新关联未确认');
+                }
             } catch (e) {
                 logger.error("Rename failed:", e);
                 toastr.error("重命名过程中出现错误: " + e.message);

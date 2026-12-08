@@ -10,8 +10,8 @@ import { logger } from './logger.js';
 import { initWorldbookRegex } from './worldbook-regex.js';
 import { applyWorldbookRuntime, commitWorldbookDraws } from './worldbook-random.js';
 import { initWorldbookQuick } from './worldbook-quick.js';
-import { applyLayoutEntries } from './layout-store.js';
-import { beginLayoutGeneration, recordLayoutActivation, finishLayoutGeneration, recordLayoutOutgoing } from './layout-runtime.js';
+import { applyLayoutEntries, relinkLayoutChat } from './layout-store.js';
+import { beginLayoutGeneration, recordLayoutActivation, finishLayoutGeneration, recordLayoutOutgoing, persistLayoutRelink } from './layout-runtime.js';
 import { wbIcon } from './worldbook-theme.js';
 
 jQuery(async () => {
@@ -65,6 +65,8 @@ jQuery(async () => {
     for (const name of ['CHAT_CHANGED', 'CHARACTER_SELECTED', 'GROUP_SELECTED']) {
         on(name, () => document.dispatchEvent(new Event('kelaode:layout-context-changed')));
     }
+    on('CHAT_RENAMED', event => persistLayoutRelink(settings => relinkLayoutChat(settings, event))
+        .catch(() => logger.warn('Chat layout relink was not confirmed.')));
     on('CHAT_COMPLETION_SETTINGS_READY', payload => recordLayoutOutgoing(payload, getContext()));
     on('GENERATION_STARTED', (type, options, dryRun) => beginLayoutGeneration(getContext(), type, options, dryRun));
     on('GENERATION_ENDED', () => finishLayoutGeneration(getContext()));
