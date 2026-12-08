@@ -961,16 +961,16 @@ div#wb-active-dropdown input.wb-gr-search-input:focus {
 .wb-dot-blue { background-color: #3b82f6; }
 .wb-dot-green { background-color: #22c55e; }
 /* --- 统计文本与进度条 --- */
-.kl-legacy-dark .wb-stats-label { 
+.kl-legacy-dark .wb-stats-label {
     color: #e5e7eb; /* 主标题变亮白 */
 }
-.kl-legacy-dark .wb-stats-total { 
+.kl-legacy-dark .wb-stats-total {
     color: #9ca3af; /* 统计总数变浅灰 */
 }
-.kl-legacy-dark .wb-progress-bar { 
+.kl-legacy-dark .wb-progress-bar {
     background: #3f3f46; /* 进度条未填充的底色变深灰 */
 }
-.kl-legacy-dark .wb-bar-legend { 
+.kl-legacy-dark .wb-bar-legend {
     color: #9ca3af; /* 图例文本变浅灰 */
 }
 
@@ -2118,18 +2118,18 @@ div#wb-active-dropdown input.wb-gr-search-input:focus {
     background-color: #e5e7eb; color: #18181b;
 }
 /* --- 下拉菜单：选中状态 --- */
-.kl-legacy-dark .wb-gr-option.selected { 
+.kl-legacy-dark .wb-gr-option.selected {
     background-color: rgba(59, 130, 246, 0.2); /* 半透明暗蓝底 */
     color: #93c5fd; /* 亮蓝字 */
 }
 
 /* --- 绑定管理：复选框选中状态 (紫系) --- */
-.kl-legacy-dark #enhanced-wb-panel-v6 .wb-check-item.checked { 
+.kl-legacy-dark #enhanced-wb-panel-v6 .wb-check-item.checked {
     background: rgba(139, 92, 246, 0.15); 
     border-color: #8b5cf6; 
     color: #c4b5fd; 
 }
-.kl-legacy-dark #enhanced-wb-panel-v6 .wb-check-item.checked::before { 
+.kl-legacy-dark #enhanced-wb-panel-v6 .wb-check-item.checked::before {
     background-color: #8b5cf6; 
     border-color: #8b5cf6; 
     box-shadow: inset 0 0 0 2px #2b2b2b; /* 中间的白点换成暗色底，防刺眼 */
@@ -2154,7 +2154,7 @@ div#wb-active-dropdown input.wb-gr-search-input:focus {
     color: #f87171;
     border-bottom-color: #ef4444;
 }
-.kl-legacy-dark .wb-search-highlight.active { 
+.kl-legacy-dark .wb-search-highlight.active {
     background-color: rgba(239, 68, 68, 0.4); 
     box-shadow: 0 0 0 2px #ef4444; 
     color: #fca5a5;
