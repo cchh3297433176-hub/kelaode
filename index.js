@@ -11,7 +11,7 @@ import { initWorldbookRegex } from './worldbook-regex.js';
 import { applyWorldbookRuntime, commitWorldbookDraws } from './worldbook-random.js';
 import { initWorldbookQuick } from './worldbook-quick.js';
 import { applyLayoutEntries, relinkLayoutChat } from './layout-store.js';
-import { beginLayoutGeneration, recordLayoutActivation, finishLayoutGeneration, recordLayoutOutgoing, persistLayoutRelink } from './layout-runtime.js';
+import { beginLayoutGeneration, recordLayoutActivation, finishLayoutGeneration, recordLayoutOutgoing, recordLayoutScan, persistLayoutRelink } from './layout-runtime.js';
 import { wbIcon } from './worldbook-theme.js';
 
 jQuery(async () => {
@@ -67,6 +67,7 @@ jQuery(async () => {
     }
     on('CHAT_RENAMED', event => persistLayoutRelink(settings => relinkLayoutChat(settings, event))
         .catch(() => logger.warn('Chat layout relink was not confirmed.')));
+    on('WORLDINFO_SCAN_DONE', args => recordLayoutScan(args, getContext()));
     on('CHAT_COMPLETION_SETTINGS_READY', payload => recordLayoutOutgoing(payload, getContext()));
     on('GENERATION_STARTED', (type, options, dryRun) => beginLayoutGeneration(getContext(), type, options, dryRun));
     on('GENERATION_ENDED', () => finishLayoutGeneration(getContext()));
