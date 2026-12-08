@@ -160,3 +160,11 @@ test('default automatic order cleanup leaves managed random entries untouched', 
     assert.equal(draft.rows.find(r => r.id === random.id).order, 50);
     assert.deepEqual(names(draft.changes()), ['x', 'y']);
 });
+
+test('moving outside depth and outlet lanes preserves inactive raw preferences', () => {
+    const a = row('a', { position:4, depth:11, role:2, outletName:'kept' });
+    const b = row('b', { position:0, depth:2, role:0, outletName:'unrelated' });
+    const d = createLayoutDraft([a,b]);
+    d.move(a.id,{ beforeId:b.id, position:b.position, depth:b.depth, role:b.role, outletName:b.outletName });
+    assert.deepEqual(plain(layoutFields(d.changes()[0])),{position:0, depth:11, role:2, order:90, disabled:false, outletName:'kept'});
+});

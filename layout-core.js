@@ -188,9 +188,12 @@ export function createLayoutDraft(rows) {
         const dest = {};
         // Dropping ahead of an existing row uses its actual native lane.
         const origin = anchor ?? moving[0];
-        for (const field of ['position', 'depth', 'role', 'outletName']) {
-            dest[field] = target[field] ?? origin[field];
+        dest.position = target.position ?? origin.position;
+        if (Number(dest.position) === 4) {
+            dest.depth = target.depth ?? origin.depth;
+            dest.role = target.role ?? origin.role;
         }
+        if (Number(dest.position) === 7) dest.outletName = target.outletName ?? origin.outletName;
         const updated = moving.map(row => ({ ...row, ...normalizePatch(dest, row) }));
         const key = lane(updated[0]);
         if (anchor && lane(anchor) !== key) throw new Error('目标位置与占位条目不一致');
