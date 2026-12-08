@@ -53,7 +53,7 @@ with sync_playwright() as p:
         dialog.get_by_label('条目正文',exact=True).first.wait_for()
         assert len(settings_calls)==start,'opening/editing layout must not write the source'
         if scheme=='light':
-            row=dialog.locator('.klu-row').filter(has=dialog.locator('.klu-title-text',has_text='Fixture Alpha'))
+            row=dialog.locator('.klu-row').filter(has=page.locator('.klu-title-text',has_text='Fixture Alpha'))
             original_order=int(row.get_by_label('Order',exact=True).input_value())
             row.get_by_label('Order',exact=True).fill(str(original_order+11))
             row.get_by_role('button',name='写入草稿').click()
