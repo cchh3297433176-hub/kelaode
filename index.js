@@ -10,6 +10,9 @@ import { logger } from './logger.js';
 import { initWorldbookRegex } from './worldbook-regex.js';
 import { applyWorldbookRuntime, commitWorldbookDraws } from './worldbook-random.js';
 import { initWorldbookQuick } from './worldbook-quick.js';
+import { applyLayoutEntries } from './layout-store.js';
+import { beginLayoutGeneration, recordLayoutActivation, finishLayoutGeneration } from './layout-runtime.js';
+import { wbIcon } from './worldbook-theme.js';
 
 jQuery(async () => {
 
@@ -21,7 +24,7 @@ jQuery(async () => {
             const targetClasses = 'interactable';
             const html = `
                 <a id="${CONFIG.btnId}" class="${targetClasses}" title="世界书管理" tabindex="0">
-                    <i class="fa-lg fa-solid fa-book-journal-whills"></i>
+                    ${wbIcon('book')}
                     <span>世界书</span>
                 </a>
             `;
@@ -42,14 +45,33 @@ jQuery(async () => {
 
     injectButton();
 
-    if (event_types.WORLDINFO_ENTRIES_LOADED) {
-        eventSource.on(event_types.WORLDINFO_ENTRIES_LOADED, lore => applyWorldbookRuntime(lore, getContext(), world_names)
-            .catch(error => logger.error('Worldbook runtime update failed:', error)));
-    }
-
-    if (event_types.WORLDINFO_ENTRIES_LOADED && event_types.WORLD_INFO_ACTIVATED) {
-        eventSource.on(event_types.WORLD_INFO_ACTIVATED, entries => commitWorldbookDraws(entries, getContext()));
-    }
+    let layoutOpening = false;
+    document.addEventListener('kelaode:open-layout', async event => {
+        if (layoutOpening) return;
+        layoutOpening = true;
+        try {
+            const { openLayoutEditor } = await import('./layout-ui.js');
+            await openLayoutEditor({ view: event.detail?.view === 'snapshots' ? 'snapshots' : 'layout' });
+        } catch {
+            toastr.error('无法打开注入布局，请重试');
+            logger.warn('Layout editor open failed.');
+        } finally {
+            layoutOpening = false;
+        }
+    });
+    const on = (name, handler) => {
+        if (event_types[name]) eventSource.on(event_types[name], handler);
+    };
+    on('GENERATION_STARTED', (type, options, dryRun) => beginLayoutGeneration(getContext(), type, options, dryRun));
+    on('GENERATION_ENDED', () => finishLayoutGeneration(getContext()));
+    on('GENERATION_STOPPED', () => finishLayoutGeneration(getContext()));
+    on('WORLDINFO_ENTRIES_LOADED', lore => applyWorldbookRuntime(lore, getContext(), world_names, Math.random, applyLayoutEntries)
+        .catch(error => logger.error('Worldbook runtime update failed:', error)));
+    on('WORLD_INFO_ACTIVATED', entries => {
+        const ctx = getContext();
+        recordLayoutActivation(entries, ctx);
+        return commitWorldbookDraws(entries, ctx);
+    });
 
     const performInit = async () => {
         try {
