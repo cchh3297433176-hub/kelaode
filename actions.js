@@ -64,7 +64,6 @@ export const Actions = {
         es.on(et.CHARACTER_SELECTED, () => {
             setTimeout(() => {
                 if (document.getElementById(CONFIG.id)) this.refreshAllContext();
-                else this.refreshAllContext();
             }, 100);
         });
         es.on(et.CHARACTER_EDITED, () => { if (document.getElementById(CONFIG.id)) this.refreshAllContext(); });
@@ -103,21 +102,29 @@ export const Actions = {
                 await API.saveMetadata(STATE.metadata);
             }
 
-            // 后台异步加载绑定映射，避免阻塞UI
-            this.loadBoundBooksSetAsync().then(boundSet => {
-                STATE.boundBooksSet = boundSet;
-                // 如果当前在管理视图，刷新以显示正确的绑定状态
-                if (STATE.currentView === 'manage') {
-                    UI.renderManageView();
-                }
-            }).catch(e => {
-                logger.error("Async load of bound books set failed:", e);
-            });
+            if (STATE.currentView === 'manage' && document.getElementById(CONFIG.id)) {
+                this.refreshManageBindings();
+            }
 
             UI.renderBookSelector();
             requestRegexSync();
         } catch (e) {
             logger.error("Failed to refresh context:", e);
+        }
+    },
+
+    async refreshManageBindings() {
+        const panel = document.getElementById(CONFIG.id);
+        if (!panel || STATE.currentView !== 'manage') return;
+        try {
+            const map = await this.loadBoundBooksSetAsync();
+            if (document.getElementById(CONFIG.id) !== panel || STATE.currentView !== 'manage') return;
+            if (STATE.boundBooksSet === map) return;
+            STATE.boundBooksSet = map;
+            STATE.isManageDirty = true;
+            UI.renderManageView(document.getElementById('wb-manage-search')?.value || '');
+        } catch {
+            logger.warn('管理页绑定统计加载失败');
         }
     },
 
@@ -139,6 +146,7 @@ export const Actions = {
             } else if (viewName === 'manage') {
                 // 修复一：确保视图显示后再计算滑块位置
                 UI.updateManageGlider(STATE.manageTab);
+                this.refreshManageBindings();
 
                 if (STATE.isManageDirty) {
                     UI.renderManageView();
@@ -319,9 +327,20 @@ export const Actions = {
       localStorage.setItem(THEME_KEY, currentTheme);
     },
 
+    async savePrimaryBinding(name, expectedAvatar) {
+        try {
+            await setCharBindings('primary', name, Boolean(name), expectedAvatar);
+            toastr.success('主世界书绑定已确认');
+        } catch (e) {
+            toastr.error(e.message);
+        } finally {
+            await this.refreshAllContext();
+            if (STATE.currentView === 'binding' && document.getElementById(CONFIG.id)) UI.renderBindingView();
+        }
+    },
+
     async saveBindings() {
         const view = document.getElementById('wb-view-binding');
-        const charPrimary = view.querySelector('#wb-bind-char-primary').value;
         const charAddTags = view.querySelectorAll('.wb-ms-tag[data-bind-type="wb-bind-char-add"]');
         const charAdditional = Array.from(charAddTags).map(el => el.dataset.val);
         const globalTags = view.querySelectorAll('.wb-ms-tag[data-bind-type="wb-bind-global"]');
@@ -335,7 +354,6 @@ export const Actions = {
             const toAdd = globalBooks.filter(b => !currentGlobal.includes(b));
 
             // Optimistically update local state and UI for immediate feedback
-            STATE.bindings.char.primary = charPrimary || null;
             STATE.bindings.char.additional = charAdditional;
             STATE.bindings.global = globalBooks;
             STATE.bindings.chat = chatBook || null;
@@ -345,9 +363,6 @@ export const Actions = {
 
             // Build all async operations in parallel
             const promises = [];
-
-            // Primary binding
-            promises.push(setCharBindings('primary', charPrimary || '', !!charPrimary));
 
             // Auxiliary binding (synchronous but triggers async save)
             const context = getContext();
@@ -659,8 +674,8 @@ export const Actions = {
              const charName = data.character?.name || data.name;
              if (!charName) return;
 
-             const map = await API.getAllBoundBookNames();
-             let bookName = null;
+             let bookName = data.character?.data?.extensions?.world || data.character?.data?.character_book?.name || null;
+             const map = bookName ? {} : (STATE.boundBooksCache?.data || {});
              // 适配新版 getAllBoundBookNames 返回结构：{ wbName: { primary: [], aux: [], global: false, chat: [] } }
              for (const [wb, bindInfo] of Object.entries(map)) {
                  // 只检查 primary 绑定：角色作为该世界书的主要绑定者

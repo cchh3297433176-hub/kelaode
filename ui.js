@@ -416,9 +416,15 @@ export const UI = {
         }
 
         const loader = document.getElementById('wb-loading-layer');
+        const started = performance.now();
+        STATE.currentView = 'editor';
 
+        let contextMs = 0;
+        let bookMs = 0;
         try {
             await Actions.refreshAllContext();
+            if (!panel.isConnected) return;
+            contextMs = Math.round(performance.now() - started);
             STATE.isManageDirty = true;
 
             const charPrimary = STATE.bindings.char.primary;
@@ -432,8 +438,11 @@ export const UI = {
             this.renderBookSelector();
             this.updateHeaderInfo();
 
+            const bookStarted = performance.now();
             if (targetBook) await Actions.loadBook(targetBook);
             else this.renderList();
+            bookMs = Math.round(performance.now() - bookStarted);
+            if (!panel.isConnected) return;
             await this.switchEditorMode();
 
         } catch (e) {
@@ -441,6 +450,7 @@ export const UI = {
             toastr.error("初始化面板数据失败");
         } finally {
             if (loader) loader.style.display = 'none';
+            logger.info('世界书面板初始化耗时', { ms: Math.round(performance.now() - started), contextMs, bookMs });
         }
 
         this.updateGlider('editor');
@@ -895,6 +905,12 @@ export const UI = {
         // 同步容器 value 属性，以便 saveBindings() 可以读取
         container.value = currentValue;
 
+        const context = getContext();
+        const expectedAvatar = context.characters[context.characterId]?.avatar;
+        const saveSelection = () => containerId === 'wb-bind-char-primary'
+            ? Actions.savePrimaryBinding(currentValue, expectedAvatar)
+            : Actions.saveBindings();
+
         const updateDisplay = () => {
             tagsEl.innerHTML = '';
             if (currentValue) {
@@ -913,7 +929,7 @@ export const UI = {
                     currentValue = '';
                     container.value = currentValue;
                     updateDisplay();
-                    Actions.saveBindings();
+                    saveSelection();
                 };
                 tagsEl.appendChild(closeIcon);
             } else {
@@ -938,7 +954,7 @@ export const UI = {
                     inputEl.value = '';
                     updateDisplay();
                     dropEl.classList.remove('show');
-                    Actions.saveBindings();
+                    saveSelection();
                 };
                 listEl.appendChild(item);
             });

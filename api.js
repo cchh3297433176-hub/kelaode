@@ -9,31 +9,56 @@ import { logger } from './logger.js';
 /**
  * [兼容性 Polyfill] 更新角色主要世界书
  */
-export async function charUpdatePrimaryWorld(name) {
+let boundScan = null;
+const primaryWrites = new Set();
+const selectedAvatar = () => {
     const context = getContext();
-    const charId = context.characterId;
-    if (charId === undefined || charId === null) return;
+    return context.characters[context.characterId]?.avatar;
+};
 
-    const character = context.characters[charId];
-    if (!character) return;
-
-    if (!character.data.extensions) character.data.extensions = {};
-    character.data.extensions.world = name;
-
-    const uiSelect = document.getElementById('character_world');
-    if (uiSelect) {
-        uiSelect.value = name;
-        uiSelect.dispatchEvent(new Event('change'));
-    }
-
-    const setWorldBtn = document.getElementById('set_character_world');
-    if (setWorldBtn) {
-        if (name) setWorldBtn.classList.add('world_set');
-        else setWorldBtn.classList.remove('world_set');
-    }
-
-    if (context.saveCharacterDebounced) {
-        context.saveCharacterDebounced();
+export async function charUpdatePrimaryWorld(name, expectedAvatar = selectedAvatar()) {
+    if (!expectedAvatar || selectedAvatar() !== expectedAvatar) throw new Error('角色已切换，请重新选择');
+    if (primaryWrites.has(expectedAvatar)) throw new Error('上一笔主世界书绑定还在保存');
+    primaryWrites.add(expectedAvatar);
+    let stage = 'write';
+    const started = performance.now();
+    try {
+        const headers = getContext().getRequestHeaders();
+        const signal = AbortSignal.timeout(12000);
+        const response = await fetch('/api/characters/merge-attributes', {
+            method: 'POST', headers, signal,
+            body: JSON.stringify({ avatars: [expectedAvatar], data: { data: { extensions: { world: name } } } }),
+        });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const report = await response.json();
+        if (!Array.isArray(report.updated) || !report.updated.includes(expectedAvatar)) throw new Error('write not acknowledged');
+        stage = 'verify';
+        const saved = await fetch('/api/characters/get', {
+            method: 'POST', headers, signal, cache: 'no-store',
+            body: JSON.stringify({ avatar_url: expectedAvatar }),
+        });
+        if (!saved.ok) throw new Error('HTTP ' + saved.status);
+        const card = await saved.json();
+        if (card?.avatar !== expectedAvatar || (card?.data?.extensions?.world ?? '') !== name) {
+            throw new Error('readback mismatch');
+        }
+        const context = getContext();
+        const current = context.characters.find(item => item?.avatar === expectedAvatar);
+        if (current?.data) {
+            current.data.extensions ??= {};
+            current.data.extensions.world = name;
+        }
+        if (selectedAvatar() === expectedAvatar) {
+            const selector = document.getElementById('character_world');
+            if (selector) selector.value = name;
+            document.getElementById('set_character_world')?.classList.toggle('world_set', Boolean(name));
+        }
+        logger.info('主世界书绑定已读回确认', { ms: Math.round(performance.now() - started) });
+    } catch {
+        logger.warn('主世界书绑定未确认', { stage, ms: Math.round(performance.now() - started) });
+        throw new Error('未能确认主世界书已保存，请重新打开角色核对后再试');
+    } finally {
+        primaryWrites.delete(expectedAvatar);
     }
 }
 
@@ -63,7 +88,7 @@ export function charSetAuxWorlds(fileName, books) {
 /**
  * 处理不同类型的世界书绑定
  */
-export async function setCharBindings(type, worldName, isEnabled) {
+export async function setCharBindings(type, worldName, isEnabled, expectedAvatar) {
     const context = getContext();
 
     // Common character info
@@ -75,10 +100,10 @@ export async function setCharBindings(type, worldName, isEnabled) {
     const charName = character?.name || 'Unknown';
 
     if (type === 'primary') {
-        if (!character) return;
+        if (!character) throw new Error('当前没有角色');
         const oldPrimary = character.data?.extensions?.world || null;
         const targetName = isEnabled ? worldName : '';
-        await charUpdatePrimaryWorld(targetName);
+        await charUpdatePrimaryWorld(targetName, expectedAvatar ?? character.avatar);
         // Remove from old primary if different
         if (oldPrimary && oldPrimary !== targetName) {
             updateBoundBooksCacheEntry(oldPrimary, {
@@ -298,6 +323,14 @@ export const API = {
     },
 
     async getAllBoundBookNames(forceRefresh = false) {
+        if (boundScan && !forceRefresh) return boundScan;
+        const scan = this.scanBoundBooks(forceRefresh);
+        boundScan = scan;
+        try { return await scan; }
+        finally { if (boundScan === scan) boundScan = null; }
+    },
+
+    async scanBoundBooks(forceRefresh = false) {
         // Return cached result if valid
         if (!forceRefresh && STATE.boundBooksCache && STATE.boundBooksCache.version === STATE.boundBooksCacheVersion) {
             return STATE.boundBooksCache.data;
@@ -334,7 +367,7 @@ export const API = {
         }
 
         // 恢复角色的分批获取逻辑，只获取角色卡信息，彻底抛弃导致严重卡顿的"历史聊天获取"
-        const batchSize = 30;
+        const batchSize = 8;
         for (let i = 0; i < characters.length; i += batchSize) {
             const chunk = characters.slice(i, i + batchSize);
             await Promise.all(chunk.map(async (charItem) => {
@@ -359,7 +392,7 @@ export const API = {
                         });
                         if (res.ok) charData = await res.json();
                     } catch (e) {
-                        console.warn(`Failed to load full data for ${charItem.name}`, e);
+                        logger.debug("角色卡绑定索引读取失败");
                     }
                 }
 
