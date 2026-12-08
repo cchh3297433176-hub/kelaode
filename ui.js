@@ -211,7 +211,7 @@ export const UI = {
         // ESC 快捷键：优先关闭子弹窗，如果没有子弹窗则关闭主面板
         const escHandler = (e) => {
             if (e.key === 'Escape') {
-                if (document.querySelector('.wb-random-dialog[open], .wb-feature-dialog[open], .kl-layout-dialog[open], .kl-layout-shell')) return;
+                if (document.querySelector('.wb-random-dialog[open], .wb-feature-dialog[open], .klu-dialog[open]')) return;
                 // 检查是否有子弹窗（模态框、弹窗、下拉菜单等）
                 const subOverlays = document.querySelectorAll('.wb-modal-overlay:not(.wb-main-panel-overlay), .wb-sort-modal-overlay, #wb-content-popup-overlay, #wb-active-dropdown, #wb-gr-tag-menu-overlay');
                 const openDropdowns = document.querySelectorAll('.wb-menu-dropdown.show, .wb-gr-dropdown.show');
