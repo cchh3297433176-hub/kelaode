@@ -30,7 +30,7 @@ with sync_playwright() as p:
             const { THEME_KEY }=await import(base+'state.js');
             localStorage.setItem(THEME_KEY,scheme);
             const w=await import('/scripts/world-info.js');
-            w.updateWorldInfoSettings(w.world_info, ['Fixture A','Fixture B']);
+            w.updateWorldInfoSettings({}, ['Fixture A','Fixture B']);
             document.querySelector('#wb-menu-btn-v6').click();
         }""",scheme)
         panel=page.locator('#enhanced-wb-panel-v6')
