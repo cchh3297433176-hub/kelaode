@@ -387,6 +387,132 @@ test('非 OpenAI 兼容后端的计数标为近似值', async () => {
     assert.match(ns.formatSummary(ns.summarize(entries, { onlyEnabled: true })).text, /≈12 Tokens/);
 });
 
+test('超时不释放真实在途，重开也不叠加', async () => {
+    let calls = 0;
+    const { ns } = await loadModule({
+        timeoutMs: 30,
+        concurrency: 2,
+        counter: () => { calls += 1; return new Promise(() => {}); },
+    });
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(makeEntries('h', 4));
+    await tick(70);
+    assert.equal(calls, 2, '并发上限内先发 2 个');
+    assert.equal(ns.status().inFlight, 2, '超时不能让真实在途归零');
+
+    // 重新打开另一本：槽位仍被占着，不能再发
+    ns.beginLoad({ book: 'B' }, { force: true });
+    ns.ensure(makeEntries('h2', 4));
+    await tick(70);
+    assert.equal(calls, 2, '槽位没归还前不该再派发');
+    assert.equal(ns.status().unavailable, true);
+    assert.equal(ns.entryLabel('h2-0'), '不可用');
+});
+
+test('晚到的 resolve 归还槽位并继续当前队列', async () => {
+    const resolvers = [];
+    let calls = 0;
+    const { ns } = await loadModule({
+        timeoutMs: 30,
+        concurrency: 2,
+        counter: text => {
+            calls += 1;
+            if (text.startsWith('r2')) return Promise.resolve(5);
+            return new Promise(resolve => resolvers.push(resolve));
+        },
+    });
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(makeEntries('r', 4));
+    await tick(60);
+    assert.equal(calls, 2);
+
+    ns.beginLoad({ book: 'B' }, { force: true });
+    ns.ensure(makeEntries('r2', 2));
+    await tick(20);
+    assert.equal(calls, 2, '旧调用仍占着槽位');
+
+    resolvers.forEach(resolve => resolve(1)); // 迟到的 resolve
+    await waitFor(ns, 2000);
+    assert.ok(calls > 2, '槽位归还后应继续派发');
+    assert.equal(ns.peek('r2-0'), 5);
+    assert.equal(ns.summarize(makeEntries('r2', 2)).complete, true);
+});
+
+test('同代成功项保持终态，超时后新编辑仍能继续', async () => {
+    const { ns } = await loadModule({
+        timeoutMs: 80,
+        concurrency: 2,
+        counter: text => {
+            if (text === 'ok') return Promise.resolve(9);
+            if (text === 'slow') return new Promise(() => {});
+            return Promise.resolve(4);
+        },
+    });
+    ns.beginLoad({ book: 'A' });
+    const entries = [
+        { uid: 0, content: 'ok', constant: false, disable: false },
+        { uid: 1, content: 'slow', constant: false, disable: false },
+        { uid: 2, content: 'later', constant: false, disable: false },
+    ];
+    ns.ensure(entries);
+    await tick(150);
+
+    assert.equal(ns.peek('ok'), 9, '已成功项必须有终态，不能因为别处超时被丢');
+    assert.equal(ns.entryLabel('ok'), '9');
+    const summary = ns.summarize(entries);
+    assert.equal(summary.failed >= 1, true);
+
+    // 新编辑：预算空出来后仍要能走下去
+    ns.ensure([{ uid: 3, content: 'new', constant: false, disable: false }]);
+    await tick(60);
+    assert.equal(ns.peek('new'), 4, '新编辑不能永久待计算');
+});
+
+test('签名变化后由调用方重建代次即可重新排队', async () => {
+    let calls = 0;
+    const { ns, holder } = await loadModule({ counter: async () => { calls += 1; return 6; } });
+    ns.beginLoad({ book: 'A' });
+    const entries = makeEntries('m', 2);
+    ns.ensure(entries);
+    await waitFor(ns);
+    assert.equal(calls, 2);
+
+    holder.current.getTokenizerModel = () => 'claude';
+    assert.equal(ns.refreshSignature(), true);
+    assert.equal(ns.activeLoad(), null, '刷新签名后没有活动代次');
+
+    // UI 的 handleTokenSettingsChanged 会做这两步
+    ns.beginLoad({ book: 'A' }, { force: true });
+    ns.ensure(entries);
+    await waitFor(ns);
+    assert.equal(calls, 4, '重建后应重新计数');
+    assert.equal(ns.summarize(entries).complete, true);
+});
+
+test('解绑只作用于订阅时的那一代', async () => {
+    const { ns } = await loadModule({ counter: async () => 3 });
+    let hits = 0;
+    const shared = () => { hits += 1; };
+
+    ns.beginLoad({ book: 'A' });
+    const offA = ns.subscribe(shared);
+    ns.ensure(makeEntries('a', 2));
+    await waitFor(ns);
+    assert.ok(hits > 0);
+
+    ns.beginLoad({ book: 'B' }, { force: true });
+    ns.subscribe(shared);
+    ns.ensure(makeEntries('b', 2));
+    await waitFor(ns);
+    const afterB = hits;
+    assert.ok(afterB > 0);
+
+    offA(); // 只应删掉 A 那一代的订阅
+    ns.ensure(makeEntries('b2', 2));
+    await waitFor(ns);
+    assert.ok(hits > afterB, 'B 代次的订阅不能被 A 的解绑误删');
+});
+
 test('渲染路径不再调用同步 getTokenCount，且废代次入口齐全', async () => {
     const ui = await readFile(new URL('../ui.js', import.meta.url), 'utf8');
     const actions = await readFile(new URL('../actions.js', import.meta.url), 'utf8');
@@ -396,7 +522,10 @@ test('渲染路径不再调用同步 getTokenCount，且废代次入口齐全', 
     assert.match(ui, /TokenStats\.cancelLoad\(\)/, '关闭面板需要作废统计');
     assert.match(ui, /TokenStats\.subscribe\(/, '弹窗需要自己订阅');
     assert.match(ui, /wb-rank-pill" data-uid=/, '排行行需要 uid 才能增量更新');
-    assert.match(actions, /TokenStats\.beginLoad\(this\.tokenIdentity\(\), \{ force: true \}\)/);
+    assert.match(actions, /TokenStats\.beginLoad\(this\.tokenIdentity\(intent\), \{ force: true \}\)/);
     assert.match(actions, /TokenStats\.beginLoad\(this\.tokenIdentity\(\)\)/);
+    assert.match(actions, /beginLoadIntent\(name\)/);
+    assert.match(actions, /if \(!this\.intentIsCurrent\(intent\)\) return;/);
+    assert.match(actions, /if \(!this\.canEditEntries\(\)\) return;/);
     assert.match(actions, /STATE\.entriesBookName = name;/);
 });

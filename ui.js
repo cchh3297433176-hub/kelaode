@@ -1090,10 +1090,14 @@ export const UI = {
     },
 
     /**
-     * 模型/分词器切换后旧 count 不再成立：清缓存并重画。
+     * 模型/分词器切换后旧 count 不再成立：清缓存、按当前身份重建代次并重算。
      */
     handleTokenSettingsChanged() {
         if (!TokenStats.refreshSignature()) return;
+        if (this.tokenEntriesCurrent()) {
+            // 面板还开着、条目属于当前书：直接换一代重新排队，不等到下次 loadBook
+            TokenStats.beginLoad(Actions.tokenIdentity(), { force: true });
+        }
         this.applyTokenLabels();
         this.renderGlobalStats();
     },
@@ -1109,7 +1113,9 @@ export const UI = {
         const summary = current
             ? TokenStats.summarize(STATE.entries, { onlyEnabled: true })
             : { count: STATE.entries.length, considered: STATE.entries.length, blue: 0, green: 0, pending: STATE.entries.length, failed: 0, complete: false };
-        countEl.innerHTML = TokenStats.formatSummary(summary).html;
+        countEl.innerHTML = TokenStats.isUnavailable() && summary.pending > 0
+            ? `<span style="margin-right:5px; color:#b45309">${summary.count} 条目 | 统计不可用，刷新页面可恢复</span>`
+            : TokenStats.formatSummary(summary).html;
         if (!current) return;
         if (!this._onTokenProgress) this._onTokenProgress = () => this.scheduleTokenRefresh();
         // 含禁用条目：行角标也要算完，页头仍只合计启用项

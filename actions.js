@@ -13,13 +13,18 @@ import { confirmBookUpdate, pickUpdateBook, requestRegexSync, saveBookChecked, u
 
 import { applyKelaodeTheme, resolveKelaodeTheme } from './worldbook-theme.js';
 
+// 加载意图序号：每次 loadBook 在第一个 await 之前就登记，晚到的回包据此丢弃。
+let loadIntentSeq = 0;
+
 export const Actions = {
     async flushPendingSave() {
         if (STATE.debouncer) {
             clearTimeout(STATE.debouncer);
             STATE.debouncer = null;
-            if (STATE.currentBookName && Array.isArray(STATE.entries)) {
-                await API.saveBookEntries(STATE.currentBookName, STATE.entries);
+            // 存到条目实际所属的那本书，不受此刻正在加载的新书影响
+            const targetBook = STATE.entriesBookName || STATE.currentBookName;
+            if (targetBook && Array.isArray(STATE.entries)) {
+                await API.saveBookEntries(targetBook, STATE.entries);
             }
         }
     },
@@ -92,15 +97,55 @@ export const Actions = {
     },
 
     /**
-     * 统计代次的身份：书 + 角色/群 + 聊天。任一项变化都算新一代。
+     * 在第一个 await 之前登记加载意图：谁要加载哪本书、属于哪个角色/群/聊天、哪个面板。
      */
-    tokenIdentity() {
+    beginLoadIntent(name) {
+        const context = getContext();
+        loadIntentSeq += 1;
+        const intent = {
+            id: loadIntentSeq,
+            book: name,
+            charId: context?.characterId ?? null,
+            groupId: context?.groupId ?? null,
+            chatId: context?.chatId ?? null,
+            panel: document.getElementById(CONFIG.id),
+        };
+        STATE.loadIntent = intent;
+        STATE.loadIntentId = intent.id;
+        return intent;
+    },
+
+    /**
+     * 这次意图还算不算数：序号没被覆盖、面板还活着、角色/群/聊天没换。
+     */
+    intentIsCurrent(intent) {
+        if (!intent || intent.id !== STATE.loadIntentId) return false;
+        if (!intent.panel || !intent.panel.isConnected) return false;
+        const context = getContext();
+        return (context?.characterId ?? null) === intent.charId
+            && (context?.groupId ?? null) === intent.groupId
+            && (context?.chatId ?? null) === intent.chatId;
+    },
+
+    /**
+     * 当前列表能不能编辑/保存：必须属于最新意图，且这条意图仍然有效。
+     */
+    canEditEntries() {
+        if (!STATE.entriesIntentId || STATE.entriesIntentId !== STATE.loadIntentId) return false;
+        return this.intentIsCurrent(STATE.loadIntent);
+    },
+
+    /**
+     * 统计代次的身份：书 + 角色/群 + 聊天 + 加载意图。任一项变化都算新一代。
+     */
+    tokenIdentity(intent = STATE.loadIntent) {
         const context = getContext();
         return {
             book: STATE.currentBookName,
             charId: context?.characterId ?? null,
             groupId: context?.groupId ?? null,
             chatId: context?.chatId ?? null,
+            load: intent?.id ?? null,
         };
     },
 
@@ -188,6 +233,7 @@ export const Actions = {
                     STATE.currentBookName = null;
                     STATE.entries = [];
                     STATE.entriesBookName = null;
+                    STATE.entriesIntentId = null;
                     UI.renderList();
                 }
                 UI.renderBookSelector();
@@ -198,19 +244,26 @@ export const Actions = {
 
     async loadBook(name) {
         if (!name) return;
+        // 第一个 await 之前先登记意图：之后每次回包都要复核自己还算不算数
+        const intent = this.beginLoadIntent(name);
         await this.flushPendingSave();
+        if (!this.intentIsCurrent(intent)) return;
+
         STATE.currentBookName = name;
         // 换书节点上立刻作废旧书的统计批次，避免把上一本的计数算进来；同名重载算新一代
         STATE.entriesBookName = null;
-        TokenStats.beginLoad(this.tokenIdentity(), { force: true });
+        STATE.entriesIntentId = null;
+        TokenStats.beginLoad(this.tokenIdentity(intent), { force: true });
         document.getElementById('wb-regex-editor')?.replaceChildren();
 
         try {
             const loadedEntries = await API.loadBook(name);
-            if (STATE.currentBookName !== name) return;
+            // 回包后复核：ABA、换角色、关面板都会让这次意图失效
+            if (!this.intentIsCurrent(intent)) return;
 
             STATE.entries = loadedEntries;
             STATE.entriesBookName = name;
+            STATE.entriesIntentId = intent.id;
             STATE.entries.sort((a, b) => {
                 const scoreA = this.getEntrySortScore(a);
                 const scoreB = this.getEntrySortScore(b);
@@ -221,11 +274,13 @@ export const Actions = {
             UI.updateHeaderInfo();
             UI.renderList();
             await UI.renderRegexEditor();
+            // 异步渲染之后再复核一次，避免把过期列表的编辑器/选择器当成当前
+            if (!this.intentIsCurrent(intent)) return;
 
             const selector = document.getElementById('wb-book-selector');
             if (selector) selector.value = name;
         } catch (e) {
-            if (STATE.currentBookName === name) {
+            if (this.intentIsCurrent(intent)) {
                 logger.error("Load book failed", e);
                 toastr.error(`无法加载世界书 "${name}"`);
             }
@@ -243,6 +298,8 @@ export const Actions = {
     },
 
     updateEntry(uid, updater) {
+        // 过期列表不能成为编辑来源：它可能已经被更新的加载覆盖
+        if (!this.canEditEntries()) return;
         const entry = STATE.entries.find(e => e.uid === uid);
         if (!entry) return;
 
@@ -498,6 +555,7 @@ export const Actions = {
                 STATE.currentBookName = null;
                 STATE.entries = [];
                 STATE.entriesBookName = null;
+                STATE.entriesIntentId = null;
                 TokenStats.cancelLoad();
             }
             await this.refreshAllContext();
@@ -670,9 +728,10 @@ export const Actions = {
             STATE.currentBookName = null;
             STATE.entries = [];
             STATE.entriesBookName = null;
+            STATE.entriesIntentId = null;
             TokenStats.cancelLoad();
             await this.refreshAllContext();
-            await this.init(); 
+            await this.init();
         } catch (e) { toastr.error("删除失败: " + e.message); }
     },
 

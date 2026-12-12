@@ -23,6 +23,10 @@ export const STATE = {
     entries: [],
     // entries 实际来自哪本书；与 currentBookName 不一致时禁止统计，避免把上一本的计数算进来
     entriesBookName: null,
+    // 加载意图：每次 loadBook 在第一个 await 前登记，晚到的回包和过期列表据此拒绝
+    loadIntent: null,
+    loadIntentId: 0,
+    entriesIntentId: null,
     allBookNames: [],
     metadata: {},
 

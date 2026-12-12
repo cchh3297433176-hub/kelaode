@@ -170,9 +170,11 @@ export function activeLoad() {
  * 订阅当前代次的进度。关闭面板/弹窗时调用返回的函数解绑。
  */
 export function subscribe(fn) {
-    if (!current || typeof fn !== 'function') return () => {};
-    current.subscribers.add(fn);
-    return () => current?.subscribers.delete(fn);
+    const load = current;
+    if (!load || typeof fn !== 'function') return () => {};
+    load.subscribers.add(fn);
+    // 只解绑订阅时所属的那一代，不碰之后新建代次的同名回调
+    return () => { load.subscribers.delete(fn); };
 }
 
 /**
@@ -202,17 +204,35 @@ export function ensure(entries, options = {}) {
     if (items.length > 0) {
         load.queue.push(...items);
         load.total += items.length;
+        // 上一次因超时停过队列，但预算已经空出来时，新条目仍然要能走下去
+        if (load.stopped && inFlight < concurrencyLimit) load.stopped = false;
         pump(load);
     }
     return load;
 }
 
+function stopUnavailable(load, reason) {
+    if (load !== current) return;
+    load.stopped = true;
+    for (const pending of load.queue) {
+        load.failed.set(pending.key, reason);
+        load.done += 1;
+    }
+    load.queue.length = 0;
+    notify(load);
+}
+
 function pump(load) {
-    if (load !== current || load.stopped || tokenizerBroken) return;
+    if (load !== current || load.stopped) return;
+    const counter = resolveCounter();
+    if (!counter) {
+        stopUnavailable(load, 'async tokenizer unavailable');
+        return;
+    }
     while (inFlight < concurrencyLimit && load.queue.length > 0) {
         const item = load.queue.shift();
         inFlight += 1;
-        void runItem(load, item);
+        void runItem(load, item, counter);
     }
 }
 
@@ -223,13 +243,18 @@ function resolveCounter() {
     return text => context.getTokenCountAsync(text);
 }
 
-function requestWithTimeout(text) {
-    const counter = resolveCounter();
-    if (!counter) return Promise.reject(new Error('async tokenizer unavailable'));
+/** 真实在途槽位：只有底层 settle 才归还，超时不归还。 */
+function releaseSlot() {
+    inFlight = Math.max(0, inFlight - 1);
+    if (current && !current.stopped) pump(current);
+}
+
+function requestWithTimeout(counter, text) {
     let native;
     try {
         native = Promise.resolve(counter(text));
     } catch (e) {
+        releaseSlot();
         return Promise.reject(e);
     }
     return new Promise((resolve, reject) => {
@@ -239,20 +264,23 @@ function requestWithTimeout(text) {
             if (settled) return;
             settled = true;
             timedOut = true;
-            // 原生调用可能永远不返回，也无法中止：计入遗留数并停止这一代队列，
-            // 不再无界追加新的请求。
+            // 原生调用可能永远不返回，也无法中止：槽位继续占着，等它真正落定再归还，
+            // 这样跨代次也不会叠出更多真实在途。
             zombies += 1;
             reject(new Error('tokenizer timeout'));
         }, requestTimeoutMs);
         native.then(
             value => {
                 if (timedOut) zombies = Math.max(0, zombies - 1);
+                releaseSlot();
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
                 resolve(value);
             },
             error => {
+                if (timedOut) zombies = Math.max(0, zombies - 1);
+                releaseSlot();
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
@@ -262,13 +290,14 @@ function requestWithTimeout(text) {
     });
 }
 
-async function runItem(load, item) {
+async function runItem(load, item, counter) {
     try {
-        const value = await requestWithTimeout(item.text);
+        const value = await requestWithTimeout(counter, item.text);
+        // 只按代次丢弃；同一代即使已经停下，已经成功的项也要有终态
+        if (load !== current) return;
         if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
             throw new Error('invalid token count');
         }
-        if (load !== current || load.stopped) return;
         const record = { value, approximate: load.approximate };
         load.results.set(item.key, record);
         remember(item.key, record);
@@ -279,8 +308,7 @@ async function runItem(load, item) {
         load.failed.set(item.key, String(error?.message || error));
         load.done += 1;
         if (/timeout/i.test(String(error?.message || ''))) {
-            // 有限失败：这一代不再继续发请求，剩下没发出去的也明确标失败，
-            // 不留永远转圈的行。
+            // 有限失败：这一代不再继续派发，剩下的标失败；真实在途仍占预算
             load.stopped = true;
             for (const pending of load.queue) {
                 load.failed.set(pending.key, 'tokenizer timeout');
@@ -289,10 +317,6 @@ async function runItem(load, item) {
             load.queue.length = 0;
         }
         notify(load);
-    } finally {
-        inFlight = Math.max(0, inFlight - 1);
-        // 槽位归还后立刻交给当前代次；旧代次完成时也要把预算让出来
-        if (current && !current.stopped) pump(current);
     }
 }
 
@@ -340,6 +364,23 @@ export function hasFailed(text) {
     return current.failed.has(cacheKey(current.signature, text));
 }
 
+/**
+ * 真实在途与不可用状态。槽位全被无法中止的调用占住时，统计只能明确报不可用。
+ */
+export function status() {
+    const load = current;
+    const busy = inFlight >= concurrencyLimit;
+    return {
+        inFlight,
+        zombies,
+        unavailable: !!load && busy && (load.stopped || load.queue.length > 0),
+    };
+}
+
+export function isUnavailable() {
+    return status().unavailable;
+}
+
 function isApproximate(text) {
     if (!current) return false;
     return current.results.get(cacheKey(current.signature, text))?.approximate === true;
@@ -355,6 +396,7 @@ export function entryLabel(text) {
         return isApproximate(text) ? `≈${value}` : String(value);
     }
     if (hasFailed(text)) return TOKEN_ERROR_TEXT;
+    if (isUnavailable()) return TOKEN_UNSUPPORTED_TEXT;
     return TOKEN_PENDING_TEXT;
 }
 
@@ -456,6 +498,8 @@ export const TokenStats = {
     entryLabel,
     summarize,
     formatSummary,
+    status,
+    isUnavailable,
     reset,
     constants: { TOKEN_PENDING_TEXT, TOKEN_ERROR_TEXT, TOKEN_UNSUPPORTED_TEXT },
     /**
