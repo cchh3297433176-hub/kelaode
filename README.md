@@ -67,6 +67,12 @@ SillyTavern 世界书管理器二改。3.0 在 SillyTavern 1.19.1 的原生注�
 node --experimental-vm-modules --test tests/*.test.mjs
 ```
 
+统计路径的合成对照（现行同步 vs 异步候选，每本 120 条、分词接口 20ms）：
+
+```sh
+node --experimental-vm-modules tests/worldbook-tokens-bench.mjs
+```
+
 可选的手机浏览器交互测试（需要 Playwright 和 Chromium）：
 
 ```sh
@@ -76,6 +82,8 @@ node tests/worldbook-regex.browser.cjs
 ```
 
 测试覆盖文件携带、选项保留、无效文件、重复绑定、异步切换、失败清理、人设绑定及生成器绑定。浏览器测试包含原生折叠层级、超长书名、内嵌编辑页签，以及可选的跨插件保存流程。测试通过不代表已在所有酒馆版本、主题和第三方插件组合上实机验证。
+
+条目 Token 统计在后台异步补齐：打开或换书先把条目列表画出来，没算完的显示「待计算」，算完一条填一条；统计失败显示「统计失败」，不拿长度估算顶替。换书会作废上一本的批次，分词器或模型切换后重算。
 
 
 ## 安装与回退

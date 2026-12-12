@@ -10,6 +10,7 @@ import { diceIcon, openRandomGroups } from './worldbook-random.js';
 import { openWorldbookQuickSettings, worldbookQuickSummary } from './worldbook-quick.js';
 import { openWorldbookSnapshots } from './worldbook-snapshots.js';
 import { wbIcon, resolveKelaodeTheme } from './worldbook-theme.js';
+import { TokenStats, TOKEN_PENDING_TEXT, TOKEN_ERROR_TEXT } from './worldbook-tokens.js';
 
 export const UI = {
     // 防抖辅助函数
@@ -1026,6 +1027,57 @@ export const UI = {
         return STATE.entries.filter(entry => entry.disable === false && entry.constant === false && entry.excludeRecursion !== true);
     },
 
+    /**
+     * 条目是否属于当前显示的书；统计不落到上一本书上。
+     */
+    tokenEntriesCurrent() {
+        return !!STATE.currentBookName && STATE.entriesBookName === STATE.currentBookName;
+    },
+
+    entryTokenLabel(entry) {
+        const text = entry?.content || '';
+        return TokenStats.entryLabel(text);
+    },
+
+    /**
+     * 只更新已算完的条目角标；没算完的保持「待计算」，不写估算值。
+     */
+    applyTokenLabels() {
+        const list = document.getElementById('wb-entry-list');
+        if (!list) return;
+        STATE.entries.forEach(entry => {
+            const card = list.querySelector(`.wb-card[data-uid="${entry.uid}"]`);
+            const el = card ? card.querySelector('.wb-token-display') : null;
+            if (!el) return;
+            const label = this.entryTokenLabel(entry);
+            if (el.textContent !== label) el.textContent = label;
+        });
+    },
+
+    scheduleTokenRefresh() {
+        if (this._tokenRefreshQueued) return;
+        this._tokenRefreshQueued = true;
+        const run = () => {
+            this._tokenRefreshQueued = false;
+            this.applyTokenLabels();
+            this.renderGlobalStats();
+        };
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+        else setTimeout(run, 16);
+    },
+
+    /**
+     * 模型/分词器切换后旧 count 不再成立：清缓存并重画。
+     */
+    handleTokenSettingsChanged() {
+        if (!TokenStats.refreshSignature()) return;
+        this.applyTokenLabels();
+        this.renderGlobalStats();
+    },
+
+    /**
+     * 统计栏：先出条目数与状态，计数在后台补齐。
+     */
     renderGlobalStats() {
         const countEl = document.getElementById('wb-display-count');
         const warningEl = document.getElementById('wb-warning-stat');
@@ -1033,15 +1085,16 @@ export const UI = {
         const erStatEl = document.getElementById('wb-exclude-recursion-stat');
         const erCountEl = document.getElementById('wb-exclude-recursion-count');
         if (countEl) {
-            let blueTokens = 0, greenTokens = 0;
-            STATE.entries.forEach(entry => {
-                if (entry.disable === false) {
-                    const t = Actions.getTokenCount(entry.content);
-                    if (entry.constant === true) blueTokens += t;
-                    else greenTokens += t;
-                }
-            });
-            countEl.innerHTML = `<span style="margin-right:5px">${STATE.entries.length} 条目 | ${blueTokens + greenTokens} Tokens</span><span style="font-size:0.9em; color:#6b7280">( <span class="wb-text-blue" title="蓝灯">${blueTokens}</span> + <span class="wb-text-green" title="绿灯">${greenTokens}</span> )</span>`;
+            const current = this.tokenEntriesCurrent();
+            const summary = current
+                ? TokenStats.summarize(STATE.entries, { onlyEnabled: true })
+                : { count: STATE.entries.length, considered: STATE.entries.length, blue: 0, green: 0, pending: STATE.entries.length, failed: 0, complete: false };
+            countEl.innerHTML = TokenStats.formatSummary(summary).html;
+            if (current && summary.pending > 0) {
+                TokenStats.ensure(STATE.currentBookName, STATE.entries, {
+                    onProgress: () => this.scheduleTokenRefresh(),
+                });
+            }
         }
         if (warningEl && warningNumEl) {
             const warnings = this.getWarningList();
@@ -1076,7 +1129,7 @@ export const UI = {
         }
 
         const tokenEl = card.querySelector('.wb-token-display');
-        if (tokenEl) tokenEl.textContent = Actions.getTokenCount(entry.content);
+        if (tokenEl) tokenEl.textContent = this.entryTokenLabel(entry);
         const warnContainer = card.querySelector('.wb-warning-container');
         if (warnContainer) {
             const showWarning = entry.disable === false && entry.constant === false && !(entry.key?.length > 0);
@@ -1221,7 +1274,7 @@ export const UI = {
                 </div>
                 <!-- Token 显示 -->
                 <div class="wb-header-item wb-item-token">
-                    <div class="wb-input-dark wb-token-display" title="Tokens">${Actions.getTokenCount(entry.content)}</div>
+                    <div class="wb-input-dark wb-token-display" title="Tokens" data-uid="${entry.uid}">${this.entryTokenLabel(entry)}</div>
                 </div>
                 <!-- 预览和删除按钮 -->
                 <div class="wb-header-item wb-item-actions">
@@ -1999,6 +2052,7 @@ export const UI = {
         document.body.appendChild(overlay);
         this.setupModalPositioning(overlay.querySelector('#wb-analysis-box'), overlay);
 
+        let tokenRefreshTimer = null;
         const render = () => {
             const sourceEntries = STATE.entries;
             const targetEntries = showAll ? sourceEntries : sourceEntries.filter(e => e.disable === false);
@@ -2010,22 +2064,40 @@ export const UI = {
                 return;
             }
 
-            // 统计所有条目的tokens（用于右上角显示）
+            // 统计所有条目的tokens（用于右上角显示）；没算完的保持待计算，不估算
             let allEnabledTokens = 0, allDisabledTokens = 0;
+            let pendingTokens = 0, failedTokens = 0;
             sourceEntries.forEach(entry => {
-                const t = Actions.getTokenCount(entry.content);
-                if (entry.disable) { allDisabledTokens += t; } else { allEnabledTokens += t; }
+                const t = TokenStats.peek(entry.content);
+                if (typeof t === 'number') {
+                    if (entry.disable) { allDisabledTokens += t; } else { allEnabledTokens += t; }
+                } else if (TokenStats.hasFailed(entry.content)) {
+                    failedTokens += 1;
+                } else {
+                    pendingTokens += 1;
+                }
             });
+            const statsReady = pendingTokens === 0 && failedTokens === 0;
 
             let blueTokens = 0, greenTokens = 0, blueCount = 0, greenCount = 0;
             const rankList = [];
 
             targetEntries.forEach(entry => {
-                const t = Actions.getTokenCount(entry.content);
+                const t = TokenStats.peek(entry.content);
                 const isBlue = !!entry.constant;
                 const isDisabled = !!entry.disable;
-                if (isBlue) { blueTokens += t; blueCount++; } else { greenTokens += t; greenCount++; }
-                rankList.push({ name: entry.comment || '未命名', tokens: t, isBlue: isBlue, isDisabled: isDisabled, uid: entry.uid });
+                if (isBlue) { blueCount++; } else { greenCount++; }
+                if (typeof t === 'number') {
+                    if (isBlue) { blueTokens += t; } else { greenTokens += t; }
+                }
+                rankList.push({
+                    name: entry.comment || '未命名',
+                    tokens: t,
+                    failed: TokenStats.hasFailed(entry.content),
+                    isBlue: isBlue,
+                    isDisabled: isDisabled,
+                    uid: entry.uid,
+                });
             });
 
             const totalTokens = blueTokens + greenTokens;
@@ -2036,23 +2108,27 @@ export const UI = {
             const greenCountPercent = totalCount > 0 ? (greenCount / totalCount * 100).toFixed(1) : 0;
 
             rankList.sort((a, b) => {
-                if (a.isBlue !== b.isBlue) return a.isBlue ? -1 : 1; 
-                return b.tokens - a.tokens; 
+                if (a.isBlue !== b.isBlue) return a.isBlue ? -1 : 1;
+                const aTokens = typeof a.tokens === 'number' ? a.tokens : -1;
+                const bTokens = typeof b.tokens === 'number' ? b.tokens : -1;
+                return bTokens - aTokens;
             });
 
             // 右上角显示的总 tokens：根据 showAll 状态决定显示已启用还是全部
-            const displayTotalTokens = showAll ? (allEnabledTokens + allDisabledTokens) : allEnabledTokens;
+            const displayTotalTokens = statsReady
+                ? (showAll ? (allEnabledTokens + allDisabledTokens) : allEnabledTokens)
+                : TOKEN_PENDING_TEXT;
 
             const progressHtml = `
                 <div class="wb-stats-row">
                     <div class="wb-stats-label"><span>Token 占比</span><span class="wb-stats-total">${displayTotalTokens}</span></div>
                     <div class="wb-progress-bar">
-                        <div class="wb-bar-seg wb-bg-blue" style="width:${bluePercent}%">${blueTokens > 0 ? blueTokens : ''}</div>
-                        <div class="wb-bar-seg wb-bg-green" style="width:${greenPercent}%">${greenTokens > 0 ? greenTokens : ''}</div>
+                        <div class="wb-bar-seg wb-bg-blue" style="width:${statsReady ? bluePercent : 0}%">${statsReady && blueTokens > 0 ? blueTokens : ''}</div>
+                        <div class="wb-bar-seg wb-bg-green" style="width:${statsReady ? greenPercent : 0}%">${statsReady && greenTokens > 0 ? greenTokens : ''}</div>
                     </div>
                     <div class="wb-bar-legend">
-                        <span><span class="wb-legend-dot wb-dot-blue"></span>蓝灯: ${bluePercent}%</span>
-                        <span><span class="wb-legend-dot wb-dot-green"></span>绿灯: ${greenPercent}%</span>
+                        <span><span class="wb-legend-dot wb-dot-blue"></span>蓝灯: ${statsReady ? bluePercent : '—'}%</span>
+                        <span><span class="wb-legend-dot wb-dot-green"></span>绿灯: ${statsReady ? greenPercent : '—'}%</span>
                     </div>
                 </div>`;
 
@@ -2069,7 +2145,8 @@ export const UI = {
 
             let rankHtmlItems = '';
             rankList.forEach(item => {
-                const percent = totalTokens > 0 ? (item.tokens / totalTokens * 100).toFixed(1) : 0;
+                const known = typeof item.tokens === 'number';
+                const percent = statsReady && known && totalTokens > 0 ? (item.tokens / totalTokens * 100).toFixed(1) : 0;
                 const isDark = document.body.classList.contains('kl-legacy-dark');
                 let barColor, trackColor;
                 if (isDark) {
@@ -2081,17 +2158,22 @@ export const UI = {
                 }
                 const bgStyle = `background: linear-gradient(to right, ${barColor} ${percent}%, ${trackColor} ${percent}%);`;
                 const disabledStyle = item.isDisabled ? 'font-style:italic; text-decoration:underline;' : '';
+                const valueHtml = known
+                    ? item.tokens
+                    : (item.failed ? TOKEN_ERROR_TEXT : TOKEN_PENDING_TEXT);
 
                 rankHtmlItems += `
                     <div class="wb-rank-pill" style="${bgStyle}">
-                        <div class="wb-rank-pill-name" title="${item.name}" style="${disabledStyle}">${item.name}</div><div class="wb-rank-pill-val" style="${disabledStyle}">${item.tokens}</div>
+                        <div class="wb-rank-pill-name" title="${item.name}" style="${disabledStyle}">${item.name}</div><div class="wb-rank-pill-val" style="${disabledStyle}">${valueHtml}</div>
                     </div>`;
             });
 
             // 右下角显示：根据 showAll 状态决定显示格式
-            const displayRankTotal = showAll
-                ? `${allEnabledTokens} + <span style="font-style:italic;">${allDisabledTokens}</span>`
-                : `${allEnabledTokens}`;
+            const displayRankTotal = !statsReady
+                ? TOKEN_PENDING_TEXT
+                : (showAll
+                    ? `${allEnabledTokens} + <span style="font-style:italic;">${allDisabledTokens}</span>`
+                    : `${allEnabledTokens}`);
 
             const rankHtml = `
                 <div class="wb-stats-row" style="flex:1; min-height:0;">
@@ -2100,12 +2182,24 @@ export const UI = {
                 </div>`;
 
             overlay.querySelector('#wb-analysis-content').innerHTML = progressHtml + pieHtml + rankHtml;
+
+            if (pendingTokens > 0 && this.tokenEntriesCurrent()) {
+                TokenStats.ensure(STATE.currentBookName, STATE.entries, {
+                    onProgress: () => {
+                        if (!overlay.isConnected || tokenRefreshTimer) return;
+                        tokenRefreshTimer = setTimeout(() => {
+                            tokenRefreshTimer = null;
+                            if (overlay.isConnected) render();
+                        }, 80);
+                    },
+                });
+            }
         };
 
         const toggleBtn = overlay.querySelector('#wb-analysis-toggle');
         toggleBtn.onclick = () => { showAll = !showAll; render(); };
-        overlay.querySelector('.wb-close-modal').onclick = () => overlay.remove();
-        overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
+        overlay.querySelector('.wb-close-modal').onclick = () => { clearTimeout(tokenRefreshTimer); overlay.remove(); };
+        overlay.onclick = (e) => { if (e.target === overlay) { clearTimeout(tokenRefreshTimer); overlay.remove(); } };
 
         render();
     },

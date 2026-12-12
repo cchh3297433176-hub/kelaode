@@ -7,6 +7,7 @@ import { CONFIG, STATE, THEME_KEY } from './state.js';
 import { API, setCharBindings, charSetAuxWorlds } from './api.js';
 import { UI } from './ui.js';
 import { logger } from './logger.js';
+import { TokenStats } from './worldbook-tokens.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
 import { confirmBookUpdate, pickUpdateBook, requestRegexSync, saveBookChecked, updateBook } from './worldbook-regex.js';
 
@@ -52,7 +53,13 @@ export const Actions = {
         const es = eventSource;
         const et = event_types;
 
-        es.on(et.SETTINGS_UPDATED, () => { if (document.getElementById(CONFIG.id)) this.refreshAllContext(); });
+        es.on(et.SETTINGS_UPDATED, () => {
+            if (document.getElementById(CONFIG.id)) {
+                this.refreshAllContext();
+                // 分词器/模型切换后旧计数不再有效，重画角标与统计栏
+                UI.handleTokenSettingsChanged?.();
+            }
+        });
         es.on(et.WORLDINFO_UPDATED, (name, data) => {
             if (STATE.currentBookName !== name) return;
             if (STATE.editLock) {
@@ -158,6 +165,7 @@ export const Actions = {
                 if (STATE.currentBookName && !STATE.allBookNames.includes(STATE.currentBookName)) {
                     STATE.currentBookName = null;
                     STATE.entries = [];
+                    STATE.entriesBookName = null;
                     UI.renderList();
                 }
                 UI.renderBookSelector();
@@ -170,6 +178,9 @@ export const Actions = {
         if (!name) return;
         await this.flushPendingSave();
         STATE.currentBookName = name;
+        // 换书节点上立刻作废旧书的统计批次，避免把上一本的计数算进来
+        STATE.entriesBookName = null;
+        TokenStats.beginBook(name);
         document.getElementById('wb-regex-editor')?.replaceChildren();
 
         try {
@@ -177,6 +188,7 @@ export const Actions = {
             if (STATE.currentBookName !== name) return;
 
             STATE.entries = loadedEntries;
+            STATE.entriesBookName = name;
             STATE.entries.sort((a, b) => {
                 const scoreA = this.getEntrySortScore(a);
                 const scoreB = this.getEntrySortScore(b);
@@ -391,6 +403,10 @@ export const Actions = {
         }
     },
 
+    /**
+     * 同步计数，保留给外部调用。渲染路径已改用异步的 TokenStats：
+     * OpenAI 兼容模式下这个调用会发同步 XHR，放在列表/页头里会卡主线程。
+     */
     getTokenCount(text) {
         if (!text) return 0;
         try {
@@ -459,6 +475,7 @@ export const Actions = {
             if (STATE.currentBookName === bookName) {
                 STATE.currentBookName = null;
                 STATE.entries = [];
+                STATE.entriesBookName = null;
             }
             await this.refreshAllContext();
             STATE.isManageDirty = true;
@@ -629,6 +646,7 @@ export const Actions = {
             await API.deleteWorldbook(STATE.currentBookName);
             STATE.currentBookName = null;
             STATE.entries = [];
+            STATE.entriesBookName = null;
             await this.refreshAllContext();
             await this.init(); 
         } catch (e) { toastr.error("删除失败: " + e.message); }

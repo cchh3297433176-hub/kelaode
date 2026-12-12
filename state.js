@@ -21,6 +21,8 @@ export const STATE = {
     isManageDirty: true,
 
     entries: [],
+    // entries 实际来自哪本书；与 currentBookName 不一致时禁止统计，避免把上一本的计数算进来
+    entriesBookName: null,
     allBookNames: [],
     metadata: {},
 
