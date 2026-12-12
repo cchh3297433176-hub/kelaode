@@ -9,7 +9,8 @@ export const TOKEN_ERROR_TEXT = '统计失败';
 
 const DEFAULT_CONCURRENCY = 3;
 const YIELD_EVERY = 4;
-const CACHE_LIMIT = 5000;
+// 键是原文，按条目正文量级估，1500 条已覆盖常见书；超出按批丢弃最旧的。
+const CACHE_LIMIT = 1500;
 
 // 合成测试注入点；生产不设置。
 let injectedCounter = null;
