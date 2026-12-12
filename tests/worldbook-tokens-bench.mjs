@@ -118,8 +118,8 @@ async function asyncRender(tokens, currentBook) {
     const before = asyncCache.size;
     const probe = startProbe();
     const started = now();
-    tokens.beginBook(currentBook.name);
-    const scope = tokens.ensure(currentBook.name, currentBook.entries, { concurrency: 3 });
+    tokens.beginLoad({ book: currentBook.name }, { force: true });
+    const scope = tokens.ensure(currentBook.entries);
     const firstPaint = now() - started;
     await new Promise(resolve => {
         const check = () => (scope.done >= scope.total ? resolve() : setTimeout(check, 1));
@@ -136,7 +136,7 @@ async function asyncRender(tokens, currentBook) {
 }
 
 const tokens = await loadTokens();
-tokens.TokenStats.__configureForTests({ counter: asyncCount });
+tokens.TokenStats.__configureForTests({ counter: asyncCount, concurrency: 3 });
 
 const coldBook = { name: '冷书', entries: makeEntries('甲') };
 const roleBooks = [

@@ -1,25 +1,33 @@
 // worldbook-tokens.js
-// 世界书条目 Token 统计：异步取原生 tokenizer、按内容缓存、可取消。
+// 世界书条目 Token 统计：异步取原生 tokenizer、按内容缓存、按加载代次取消。
 // 只服务显示。生成注入、预算、原生 Token 语义与配套正则都不经过这里。
 
 import { getContext } from '../../../extensions.js';
 
 export const TOKEN_PENDING_TEXT = '待计算';
 export const TOKEN_ERROR_TEXT = '统计失败';
+export const TOKEN_UNSUPPORTED_TEXT = '不可用';
 
-const DEFAULT_CONCURRENCY = 3;
-const YIELD_EVERY = 4;
-// 键是原文，按条目正文量级估，1500 条已覆盖常见书；超出按批丢弃最旧的。
+const GLOBAL_CONCURRENCY = 3;
+const REQUEST_TIMEOUT_MS = 12000;
 const CACHE_LIMIT = 1500;
+
+// 合成测试可覆盖的两项；生产保持上面的默认值。
+let requestTimeoutMs = REQUEST_TIMEOUT_MS;
+let concurrencyLimit = GLOBAL_CONCURRENCY;
 
 // 合成测试注入点；生产不设置。
 let injectedCounter = null;
 
-let epoch = 0;
-let activeScope = null;
+let generation = 0;
+let current = null;
+/** @type {Set<Function>} 当前代次的订阅者 */
 let lastSignature = null;
+let inFlight = 0;
+let zombies = 0;
+let tokenizerBroken = false;
 
-/** @type {Map<string, number>} `${signature}\0${text}` -> count */
+/** @type {Map<string, {value: number, approximate: boolean}>} 有界跨书缓存 */
 const cache = new Map();
 
 function safeContext() {
@@ -30,8 +38,14 @@ function safeContext() {
     }
 }
 
+function hashString(str) {
+    let hash = 5381;
+    for (let i = 0; i < str.length; i += 1) hash = ((hash << 5) + hash + str.charCodeAt(i)) | 0;
+    return (hash >>> 0).toString(36);
+}
+
 /**
- * 分词器/模型的指纹。切换模型或分词器后旧缓存与在途结果都不再适用。
+ * 分词器/模型的指纹。切换模型、分词器或文本补全后端后旧结果都不再适用。
  */
 export function currentSignature() {
     const context = safeContext();
@@ -46,20 +60,240 @@ export function currentSignature() {
             model = '';
         }
     }
-    return `${context.mainApi ?? ''}|${tokenizer}|${model}`;
-}
-
-function cacheKey(text, signature) {
-    return `${signature}\u0000${text}`;
+    let backend = '';
+    try {
+        backend = JSON.stringify(context.textCompletionSettings || {});
+    } catch (e) {
+        backend = '';
+    }
+    return `${context.mainApi ?? ''}|${tokenizer}|${model}|${hashString(backend)}`;
 }
 
 /**
- * 渲染路径用的签名：优先取当前作用域，避免每张卡都重新组装一次 context。
+ * 非 OpenAI 兼容后端由原生分词器决定，可能是估算值；标记出来，不冒充精确值。
  */
-function activeSignature() {
-    if (activeScope) return activeScope.signature;
-    if (lastSignature === null) lastSignature = currentSignature();
-    return lastSignature;
+export function isApproximateBackend() {
+    const context = safeContext();
+    return (context?.mainApi ?? 'openai') !== 'openai';
+}
+
+function cacheKey(signature, text) {
+    return `${signature}\u0000${text}`;
+}
+
+function remember(key, entry) {
+    if (cache.size >= CACHE_LIMIT) {
+        let drop = Math.ceil(CACHE_LIMIT / 4);
+        for (const oldKey of cache.keys()) {
+            cache.delete(oldKey);
+            if (--drop <= 0) break;
+        }
+    }
+    cache.set(key, entry);
+}
+
+function identityId(identity = {}) {
+    return [
+        identity.book ?? '',
+        identity.charId ?? '',
+        identity.groupId ?? '',
+        identity.chatId ?? '',
+    ].join('|');
+}
+
+function notify(load, extra) {
+    if (!load) return;
+    for (const fn of load.subscribers) {
+        try {
+            fn(load, extra);
+        } catch (e) {
+            // 单个订阅者的异常不该打断统计
+        }
+    }
+}
+
+/**
+ * 开始一代统计。force=true 表示这是一次真正的重新加载（同名也算新代）。
+ */
+export function beginLoad(identity = {}, { force = false } = {}) {
+    const signature = currentSignature();
+    if (signature !== lastSignature) {
+        cache.clear();
+        lastSignature = signature;
+        tokenizerBroken = false;
+        zombies = 0;
+    }
+    const identityKey = identityId(identity);
+    if (!force && current && current.identityKey === identityKey && current.signature === signature) {
+        return current;
+    }
+    if (current) {
+        const previous = current;
+        previous.queue.length = 0;
+        previous.stopped = true;
+        current = null;
+        notify(previous, { cancelled: true });
+    }
+    generation += 1;
+    current = {
+        id: generation,
+        identityKey,
+        signature,
+        approximate: isApproximateBackend(),
+        results: new Map(),
+        failed: new Map(),
+        queue: [],
+        queued: new Set(),
+        subscribers: new Set(),
+        stopped: false,
+        done: 0,
+        total: 0,
+    };
+    return current;
+}
+
+export function cancelLoad() {
+    if (current) {
+        const previous = current;
+        previous.queue.length = 0;
+        previous.stopped = true;
+        current = null;
+        notify(previous, { cancelled: true });
+    }
+}
+
+export function activeLoad() {
+    return current;
+}
+
+/**
+ * 订阅当前代次的进度。关闭面板/弹窗时调用返回的函数解绑。
+ */
+export function subscribe(fn) {
+    if (!current || typeof fn !== 'function') return () => {};
+    current.subscribers.add(fn);
+    return () => current?.subscribers.delete(fn);
+}
+
+/**
+ * 幂等地补齐条目计数。同一段内容只发一次请求，命中跨书缓存直接算完成。
+ */
+export function ensure(entries, options = {}) {
+    const load = current;
+    if (!load) return null;
+    if (typeof options.onProgress === 'function') load.subscribers.add(options.onProgress);
+
+    const items = [];
+    let hits = 0;
+    for (const entry of entries || []) {
+        const text = typeof entry === 'string' ? entry : entry?.content;
+        if (typeof text !== 'string' || text.length === 0) continue;
+        const key = cacheKey(load.signature, text);
+        if (load.results.has(key) || load.failed.has(key) || load.queued.has(key)) continue;
+        if (cache.has(key)) {
+            load.results.set(key, cache.get(key));
+            hits += 1;
+            continue;
+        }
+        load.queued.add(key);
+        items.push({ key, text });
+    }
+    if (hits > 0) notify(load);
+    if (items.length > 0) {
+        load.queue.push(...items);
+        load.total += items.length;
+        pump(load);
+    }
+    return load;
+}
+
+function pump(load) {
+    if (load !== current || load.stopped || tokenizerBroken) return;
+    while (inFlight < concurrencyLimit && load.queue.length > 0) {
+        const item = load.queue.shift();
+        inFlight += 1;
+        void runItem(load, item);
+    }
+}
+
+function resolveCounter() {
+    if (typeof injectedCounter === 'function') return injectedCounter;
+    const context = safeContext();
+    if (!context || typeof context.getTokenCountAsync !== 'function') return null;
+    return text => context.getTokenCountAsync(text);
+}
+
+function requestWithTimeout(text) {
+    const counter = resolveCounter();
+    if (!counter) return Promise.reject(new Error('async tokenizer unavailable'));
+    let native;
+    try {
+        native = Promise.resolve(counter(text));
+    } catch (e) {
+        return Promise.reject(e);
+    }
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let timedOut = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            timedOut = true;
+            // 原生调用可能永远不返回，也无法中止：计入遗留数并停止这一代队列，
+            // 不再无界追加新的请求。
+            zombies += 1;
+            reject(new Error('tokenizer timeout'));
+        }, requestTimeoutMs);
+        native.then(
+            value => {
+                if (timedOut) zombies = Math.max(0, zombies - 1);
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(value);
+            },
+            error => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                reject(error);
+            },
+        );
+    });
+}
+
+async function runItem(load, item) {
+    try {
+        const value = await requestWithTimeout(item.text);
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+            throw new Error('invalid token count');
+        }
+        if (load !== current || load.stopped) return;
+        const record = { value, approximate: load.approximate };
+        load.results.set(item.key, record);
+        remember(item.key, record);
+        load.done += 1;
+        notify(load);
+    } catch (error) {
+        if (load !== current) return;
+        load.failed.set(item.key, String(error?.message || error));
+        load.done += 1;
+        if (/timeout/i.test(String(error?.message || ''))) {
+            // 有限失败：这一代不再继续发请求，剩下没发出去的也明确标失败，
+            // 不留永远转圈的行。
+            load.stopped = true;
+            for (const pending of load.queue) {
+                load.failed.set(pending.key, 'tokenizer timeout');
+                load.done += 1;
+            }
+            load.queue.length = 0;
+        }
+        notify(load);
+    } finally {
+        inFlight = Math.max(0, inFlight - 1);
+        // 槽位归还后立刻交给当前代次；旧代次完成时也要把预算让出来
+        if (current && !current.stopped) pump(current);
+    }
 }
 
 /**
@@ -70,191 +304,20 @@ export function refreshSignature() {
     if (live === lastSignature) return false;
     cache.clear();
     lastSignature = live;
-    epoch += 1;
-    activeScope = null;
+    tokenizerBroken = false;
+    zombies = 0;
+    if (current) {
+        const previous = current;
+        previous.queue.length = 0;
+        previous.stopped = true;
+        current = null;
+        notify(previous, { cancelled: true });
+    }
     return true;
 }
 
 export function signatureChanged() {
-    return currentSignature() !== activeSignature();
-}
-
-function remember(key, value) {
-    if (cache.size >= CACHE_LIMIT) {
-        // 简单丢弃最旧的一批，避免长会话里无限增长。
-        let drop = Math.ceil(CACHE_LIMIT / 4);
-        for (const oldKey of cache.keys()) {
-            cache.delete(oldKey);
-            if (--drop <= 0) break;
-        }
-    }
-    cache.set(key, value);
-}
-
-function isScopeActive(scope) {
-    return !!scope && activeScope === scope && scope.epoch === epoch;
-}
-
-function beginScope(bookName, signature) {
-    epoch += 1;
-    activeScope = {
-        epoch,
-        bookName: bookName ?? null,
-        signature,
-        queue: [],
-        queued: new Set(),
-        failed: new Set(),
-        done: 0,
-        total: 0,
-        workers: 0,
-    };
-    return activeScope;
-}
-
-function yieldToEventLoop() {
-    return new Promise(resolve => {
-        if (typeof setTimeout === 'function') setTimeout(resolve, 0);
-        else resolve();
-    });
-}
-
-function resolveCounter() {
-    if (typeof injectedCounter === 'function') return injectedCounter;
-    const context = safeContext();
-    if (!context || typeof context.getTokenCountAsync !== 'function') return null;
-    return text => context.getTokenCountAsync(text);
-}
-
-async function countText(text) {
-    const counter = resolveCounter();
-    if (!counter) throw new Error('async tokenizer unavailable');
-    const value = await counter(text);
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-        throw new Error('invalid token count');
-    }
-    return value;
-}
-
-function notify(scope, options) {
-    if (typeof options.onProgress === 'function') {
-        try {
-            options.onProgress(scope);
-        } catch (e) {
-            // 渲染回调的异常不该打断统计。
-        }
-    }
-}
-
-async function worker(scope, options) {
-    try {
-        let sinceYield = 0;
-        while (isScopeActive(scope) && scope.queue.length > 0) {
-            const text = scope.queue.shift();
-            const key = cacheKey(text, scope.signature);
-            if (cache.has(key) || scope.failed.has(key)) continue;
-            try {
-                const value = await countText(text);
-                // 结果回来时书已经换了：丢弃，不写进任何显示。
-                if (!isScopeActive(scope)) return;
-                remember(key, value);
-            } catch (e) {
-                if (!isScopeActive(scope)) return;
-                scope.failed.add(key);
-            }
-            scope.done += 1;
-            if (!isScopeActive(scope)) return;
-            notify(scope, options);
-            sinceYield += 1;
-            if (sinceYield >= YIELD_EVERY) {
-                sinceYield = 0;
-                await yieldToEventLoop();
-            }
-        }
-    } finally {
-        scope.workers -= 1;
-        if (isScopeActive(scope) && scope.queue.length > 0) pump(scope, options);
-    }
-}
-
-function pump(scope, options) {
-    const concurrency = Math.max(1, Number(options.concurrency) || DEFAULT_CONCURRENCY);
-    while (isScopeActive(scope) && scope.workers < concurrency && scope.queue.length > 0) {
-        scope.workers += 1;
-        void worker(scope, options);
-    }
-}
-
-/**
- * 为一本书建立统计作用域；旧书的在途批次立即作废。
- */
-export function beginBook(bookName) {
-    const signature = currentSignature();
-    if (signature !== lastSignature) {
-        cache.clear();
-        lastSignature = signature;
-    }
-    if (activeScope && activeScope.bookName === (bookName ?? null) && activeScope.signature === signature) {
-        // 重新打开同一本：允许先前失败的条目再试一次，已在途的不重复发。
-        for (const key of activeScope.failed) activeScope.queued.delete(key);
-        activeScope.failed.clear();
-        return activeScope;
-    }
-    return beginScope(bookName, signature);
-}
-
-/**
- * 幂等地补齐这本书缺失的条目计数。同一段内容只发一次请求。
- * @param {string|null} bookName
- * @param {Array<{content?: string, constant?: boolean}>|string[]} entries
- * @param {{concurrency?: number, onProgress?: (scope: object) => void}} options
- */
-export function ensure(bookName, entries, options = {}) {
-    const signature = currentSignature();
-    if (signature !== lastSignature) {
-        cache.clear();
-        lastSignature = signature;
-    }
-    let scope = activeScope;
-    if (!scope || scope.bookName !== (bookName ?? null) || scope.signature !== signature) {
-        if (scope && scope.bookName !== (bookName ?? null)) {
-            // 换书：旧批次直接作废，残留结果在 worker 里被丢弃。
-            scope.queue.length = 0;
-        }
-        scope = beginScope(bookName, signature);
-    }
-
-    const texts = [];
-    for (const entry of entries || []) {
-        const text = typeof entry === 'string' ? entry : entry?.content;
-        if (typeof text !== 'string' || text.length === 0) continue;
-        const key = cacheKey(text, signature);
-        if (cache.has(key) || scope.failed.has(key) || scope.queued.has(key)) continue;
-        scope.queued.add(key);
-        texts.push(text);
-    }
-
-    if (texts.length > 0) {
-        scope.queue.push(...texts);
-        scope.total += texts.length;
-        pump(scope, options);
-    }
-    return scope;
-}
-
-/**
- * 取消所有在途统计（关闭面板、换书、重置缓存）。
- */
-export function cancel() {
-    if (activeScope) activeScope.queue.length = 0;
-    epoch += 1;
-    activeScope = null;
-}
-
-export function reset() {
-    cache.clear();
-    lastSignature = null;
-    epoch += 1;
-    activeScope = null;
+    return currentSignature() !== lastSignature;
 }
 
 /**
@@ -263,14 +326,23 @@ export function reset() {
 export function peek(text) {
     if (typeof text !== 'string') return null;
     if (text.length === 0) return 0;
-    const value = cache.get(cacheKey(text, activeSignature()));
-    return typeof value === 'number' ? value : null;
+    const load = current;
+    const signature = load ? load.signature : (lastSignature ?? currentSignature());
+    const key = cacheKey(signature, text);
+    if (load && load.results.has(key)) return load.results.get(key).value;
+    if (cache.has(key)) return cache.get(key).value;
+    return null;
 }
 
 export function hasFailed(text) {
     if (typeof text !== 'string' || text.length === 0) return false;
-    if (!activeScope) return false;
-    return activeScope.failed.has(cacheKey(text, activeScope.signature));
+    if (!current) return false;
+    return current.failed.has(cacheKey(current.signature, text));
+}
+
+function isApproximate(text) {
+    if (!current) return false;
+    return current.results.get(cacheKey(current.signature, text))?.approximate === true;
 }
 
 /**
@@ -278,7 +350,10 @@ export function hasFailed(text) {
  */
 export function entryLabel(text) {
     const value = peek(text);
-    if (typeof value === 'number') return String(value);
+    if (typeof value === 'number') {
+        if (value === 0) return '0';
+        return isApproximate(text) ? `≈${value}` : String(value);
+    }
     if (hasFailed(text)) return TOKEN_ERROR_TEXT;
     return TOKEN_PENDING_TEXT;
 }
@@ -286,37 +361,32 @@ export function entryLabel(text) {
 /**
  * 汇总当前条目的计数状态。
  * @param {Array<{content?: string, constant?: boolean, disable?: boolean}>|string[]} entries
- * @param {{onlyEnabled?: boolean}} [options] 仅已启用条目参与统计（顶栏总量沿用原生口径）
+ * @param {{onlyEnabled?: boolean}} [options] 仅已启用条目参与合计（页头口径）
  */
 export function summarize(entries, options = {}) {
     const list = entries || [];
-    const signature = activeSignature();
     const onlyEnabled = options.onlyEnabled === true;
     let blue = 0;
     let green = 0;
     let pending = 0;
     let failed = 0;
     let considered = 0;
+    let approximate = false;
 
     for (const entry of list) {
         if (onlyEnabled && typeof entry !== 'string' && entry?.disable === true) continue;
         const text = typeof entry === 'string' ? entry : (entry?.content || '');
-        if (typeof text !== 'string' || text.length === 0) {
-            // 空内容按原生语义计 0，算已完成。
-            considered += 1;
-            continue;
-        }
-        const key = cacheKey(text, signature);
-        const value = cache.get(key);
+        considered += 1;
+        if (typeof text !== 'string' || text.length === 0) continue;
+        const value = peek(text);
         if (typeof value === 'number') {
             if (typeof entry !== 'string' && entry?.constant === true) blue += value;
             else green += value;
-            considered += 1;
+            if (isApproximate(text)) approximate = true;
             continue;
         }
-        if (activeScope && activeScope.failed.has(key)) failed += 1;
+        if (hasFailed(text)) failed += 1;
         else pending += 1;
-        considered += 1;
     }
 
     return {
@@ -326,6 +396,7 @@ export function summarize(entries, options = {}) {
         green,
         pending,
         failed,
+        approximate,
         complete: pending === 0 && failed === 0,
     };
 }
@@ -340,16 +411,18 @@ export function formatSummary(summary) {
     const green = summary?.green ?? 0;
     const pending = summary?.pending ?? 0;
     const failed = summary?.failed ?? 0;
+    const approximate = summary?.approximate === true;
     const settled = considered - pending;
+    const mark = approximate ? '≈' : '';
 
     let text;
     if (pending > 0) {
         text = `${count} 条目 | ${TOKEN_PENDING_TEXT} (${settled}/${considered})`;
         if (failed > 0) text += `，${failed} 条${TOKEN_ERROR_TEXT}`;
     } else if (failed > 0) {
-        text = `${count} 条目 | ${failed} 条${TOKEN_ERROR_TEXT}，其余 ${blue + green} Tokens`;
+        text = `${count} 条目 | ${failed} 条${TOKEN_ERROR_TEXT}，其余 ${mark}${blue + green} Tokens`;
     } else {
-        text = `${count} 条目 | ${blue + green} Tokens`;
+        text = `${count} 条目 | ${mark}${blue + green} Tokens`;
     }
 
     const detail = summary?.complete
@@ -358,26 +431,40 @@ export function formatSummary(summary) {
     return { text, html: `<span style="margin-right:5px">${text}</span>${detail}` };
 }
 
+export function reset() {
+    cache.clear();
+    lastSignature = null;
+    current = null;
+    inFlight = 0;
+    zombies = 0;
+    tokenizerBroken = false;
+    generation += 1;
+}
+
 export const TokenStats = {
     currentSignature,
-    activeSignature,
+    isApproximateBackend,
+    beginLoad,
+    cancelLoad,
+    activeLoad,
+    subscribe,
+    ensure,
     refreshSignature,
     signatureChanged,
-    beginBook,
-    ensure,
-    cancel,
-    reset,
     peek,
     hasFailed,
     entryLabel,
     summarize,
     formatSummary,
-    constants: { TOKEN_PENDING_TEXT, TOKEN_ERROR_TEXT },
+    reset,
+    constants: { TOKEN_PENDING_TEXT, TOKEN_ERROR_TEXT, TOKEN_UNSUPPORTED_TEXT },
     /**
      * 合成测试专用：注入计数器并重置全部状态。
      */
-    __configureForTests({ counter = null } = {}) {
+    __configureForTests({ counter = null, timeoutMs = REQUEST_TIMEOUT_MS, concurrency = GLOBAL_CONCURRENCY } = {}) {
         injectedCounter = counter;
+        requestTimeoutMs = timeoutMs;
+        concurrencyLimit = Math.max(1, concurrency);
         reset();
     },
 };

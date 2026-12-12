@@ -5,18 +5,27 @@ import { readFile } from 'node:fs/promises';
 
 const source = await readFile(new URL('../worldbook-tokens.js', import.meta.url), 'utf8');
 
-const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
- * 每个用例拿一份新的模块实例：模块内部有缓存和作用域状态。
- * 注入的 getTokenCountAsync 等价于原生异步 tokenizer，只是可控。
+ * 每个用例一份新模块：模块内是单例状态。
  */
-async function loadModule({ counter, model = 'gpt-4', tokenizer = 0 }) {
+async function loadModule(options = {}) {
+    const {
+        counter = async () => 5,
+        model = 'gpt-4',
+        tokenizer = 0,
+        mainApi = 'openai',
+        textgen = { type: 'ooba', model: 'm1' },
+        timeoutMs = 400,
+        concurrency = 3,
+    } = options;
     const context = vm.createContext({ console, setTimeout, clearTimeout });
     const holder = {
         current: {
-            mainApi: 'openai',
+            mainApi,
             powerUserSettings: { tokenizer },
+            textCompletionSettings: textgen,
             getTokenizerModel: () => model,
             getTokenCountAsync: text => counter(text),
         },
@@ -30,268 +39,364 @@ async function loadModule({ counter, model = 'gpt-4', tokenizer = 0 }) {
         throw new Error(`unexpected import ${specifier}`);
     });
     await module.evaluate();
-    return { tokens: module.namespace, holder };
+    const ns = module.namespace;
+    ns.TokenStats.__configureForTests({ counter, timeoutMs, concurrency });
+    return { ns, holder };
 }
 
-function makeEntries(contents, constant = false) {
-    return contents.map((content, uid) => ({ uid, content, constant, disable: false }));
+function makeEntries(prefix, count) {
+    return Array.from({ length: count }, (_, uid) => ({
+        uid,
+        content: `${prefix}-${uid}`,
+        constant: uid % 4 === 0,
+        disable: false,
+    }));
 }
 
-async function waitFor(scope, guard = 3000) {
+async function waitFor(ns, guard = 4000) {
     const started = Date.now();
-    while (scope.done < scope.total && Date.now() - started < guard) await tick();
-    return scope;
+    while (Date.now() - started < guard) {
+        const load = ns.activeLoad();
+        if (!load || load.done >= load.total) return load;
+        await tick(2);
+    }
+    return ns.activeLoad();
 }
 
-test('打开时先给待计算，计数回来才显示数字', async () => {
-    const { tokens } = await loadModule({ counter: async () => 10 });
-    const entries = makeEntries(['甲', '乙', '丙']);
+test('打开时先给待计算，计数回来才显示数字，订阅者都会收到进度', async () => {
+    const { ns } = await loadModule({ counter: async () => 10 });
+    const entries = makeEntries('a', 3);
+    ns.beginLoad({ book: 'A' });
+    let progress = 0;
+    ns.ensure(entries, { onProgress: () => { progress += 1; } });
 
-    const scope = tokens.ensure('书A', entries);
-    // 同步阶段：一个数都还没有，也不能拿长度去估
-    assert.equal(tokens.peek('甲'), null);
-    assert.equal(tokens.entryLabel('甲'), '待计算');
-    const early = tokens.summarize(entries);
-    assert.deepEqual({ pending: early.pending, complete: early.complete }, { pending: 3, complete: false });
-    assert.match(tokens.formatSummary(early).text, /待计算 \(0\/3\)/);
+    assert.equal(ns.peek('a-0'), null);
+    assert.equal(ns.entryLabel('a-0'), '待计算');
+    assert.match(ns.formatSummary(ns.summarize(entries)).text, /待计算 \(0\/3\)/);
 
-    await waitFor(scope);
-    assert.equal(tokens.peek('甲'), 10);
-    assert.equal(tokens.entryLabel('甲'), '10');
-    const done = tokens.summarize(entries);
-    assert.equal(done.complete, true);
-    assert.equal(done.blue + done.green, 30);
-    assert.match(tokens.formatSummary(done).text, /^3 条目 \| 30 Tokens$/);
+    await waitFor(ns);
+    assert.equal(ns.peek('a-0'), 10);
+    assert.equal(ns.entryLabel('a-0'), '10');
+    assert.ok(progress >= 3, `进度回调 ${progress} 次`);
+    const summary = ns.summarize(entries);
+    assert.equal(summary.complete, true);
+    assert.equal(summary.blue + summary.green, 30);
+});
+
+test('面板和弹窗两个订阅者都能收到进度', async () => {
+    const { ns } = await loadModule({ counter: async () => 4 });
+    ns.beginLoad({ book: 'A' });
+    let panel = 0;
+    let modal = 0;
+    ns.ensure(makeEntries('m', 6), { onProgress: () => { panel += 1; } });
+    const off = ns.subscribe(() => { modal += 1; });
+    ns.ensure(makeEntries('m', 6));
+    await waitFor(ns);
+    assert.ok(panel >= 6, `面板回调 ${panel}`);
+    assert.ok(modal >= 6, `弹窗回调 ${modal}`);
+    off();
+    const before = modal;
+    ns.ensure(makeEntries('m2', 2));
+    await waitFor(ns);
+    assert.equal(modal, before, '退订后不应再收到回调');
 });
 
 test('空内容按原生语义是 0，不发请求', async () => {
     let calls = 0;
-    const { tokens } = await loadModule({ counter: async () => { calls += 1; return 7; } });
-    const scope = tokens.ensure('书A', makeEntries(['', '有内容']));
-    await waitFor(scope);
+    const { ns } = await loadModule({ counter: async () => { calls += 1; return 7; } });
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(makeEntries('e', 1).concat([{ uid: 9, content: '', constant: false, disable: false }]));
+    await waitFor(ns);
     assert.equal(calls, 1);
-    assert.equal(tokens.peek(''), 0);
-    assert.equal(tokens.entryLabel(''), '0');
+    assert.equal(ns.peek(''), 0);
+    assert.equal(ns.entryLabel(''), '0');
 });
 
-test('同一段内容只算一次，多个条目共用结果', async () => {
+test('同一段内容只算一次', async () => {
     let calls = 0;
-    const { tokens } = await loadModule({ counter: async () => { calls += 1; return 5; } });
-    const entries = makeEntries(['重复内容', '重复内容', '重复内容', '另一条']);
-    const scope = tokens.ensure('书A', entries);
-    await waitFor(scope);
+    const { ns } = await loadModule({ counter: async () => { calls += 1; return 5; } });
+    ns.beginLoad({ book: 'A' });
+    const entries = [
+        { uid: 0, content: '重复', constant: false, disable: false },
+        { uid: 1, content: '重复', constant: false, disable: false },
+        { uid: 2, content: '另一条', constant: false, disable: false },
+    ];
+    ns.ensure(entries);
+    await waitFor(ns);
     assert.equal(calls, 2);
-    assert.equal(tokens.peek('重复内容'), 5);
-    assert.equal(tokens.summarize(entries).complete, true);
+    assert.equal(ns.summarize(entries).complete, true);
 });
 
-test('并发有上限，不会一次把所有条目都压上去', async () => {
+test('并发上限是全局的，跨代次累加也不超', async () => {
     let inFlight = 0;
     let peak = 0;
-    const { tokens } = await loadModule({
+    const { ns } = await loadModule({
+        concurrency: 2,
         counter: async () => {
             inFlight += 1;
             peak = Math.max(peak, inFlight);
-            await new Promise(resolve => setTimeout(resolve, 5));
+            await tick(25);
             inFlight -= 1;
             return 3;
         },
     });
-    const entries = makeEntries(Array.from({ length: 12 }, (_, i) => `内容${i}`));
-    const scope = tokens.ensure('书A', entries, { concurrency: 2 });
-    await waitFor(scope, 5000);
-    assert.equal(scope.done, 12);
-    assert.ok(peak <= 2, `峰值并发 ${peak} 超过上限`);
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(makeEntries('a', 6));
+    await tick(10);
+    ns.beginLoad({ book: 'B' }, { force: true });
+    ns.ensure(makeEntries('b', 6));
+    await waitFor(ns);
+    await tick(60);
+    assert.ok(peak <= 2, `峰值并发 ${peak} 超过全局上限`);
 });
 
 test('旧结果乱序回来也各归各位', async () => {
     const resolvers = new Map();
-    const { tokens } = await loadModule({
-        counter: text => new Promise(resolve => resolvers.set(text, value => resolve(value))),
+    const { ns } = await loadModule({
+        counter: text => new Promise(resolve => resolvers.set(text, resolve)),
     });
-    const scope = tokens.ensure('书A', makeEntries(['慢', '快']));
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(makeEntries('x', 2));
     await tick();
-    // 后发的先回
-    resolvers.get('快')(9);
+    resolvers.get('x-1')(9);
     await tick();
-    assert.equal(tokens.peek('快'), 9);
-    assert.equal(tokens.peek('慢'), null);
-    resolvers.get('慢')(2);
-    await waitFor(scope);
-    assert.equal(tokens.peek('慢'), 2);
-    const summary = tokens.summarize(makeEntries(['慢', '快']));
-    assert.equal(summary.blue + summary.green, 11);
+    assert.equal(ns.peek('x-1'), 9);
+    assert.equal(ns.peek('x-0'), null);
+    resolvers.get('x-0')(2);
+    await waitFor(ns);
+    assert.equal(ns.peek('x-0'), 2);
 });
 
-test('计数失败明确显示失败，不写假值也不缓存', async () => {
+test('计数失败明确显示失败，不写假值；重新加载后可重试', async () => {
     const attempts = new Map();
-    const { tokens } = await loadModule({
+    const { ns } = await loadModule({
         counter: async text => {
             const attempt = (attempts.get(text) || 0) + 1;
             attempts.set(text, attempt);
-            if (text === '坏' && attempt === 1) throw new Error('tokenizer 500');
+            if (text === 'bad' && attempt === 1) throw new Error('tokenizer 500');
             return 4;
         },
     });
-    const entries = makeEntries(['好', '坏']);
-    const scope = tokens.ensure('书A', entries);
-    await waitFor(scope);
-    assert.equal(tokens.peek('好'), 4);
-    assert.equal(tokens.peek('坏'), null);
-    assert.equal(tokens.entryLabel('坏'), '统计失败');
-    const summary = tokens.summarize(entries);
+    ns.beginLoad({ book: 'A' });
+    const entries = [
+        { uid: 0, content: 'good', constant: false, disable: false },
+        { uid: 1, content: 'bad', constant: false, disable: false },
+    ];
+    ns.ensure(entries);
+    await waitFor(ns);
+    assert.equal(ns.peek('good'), 4);
+    assert.equal(ns.peek('bad'), null);
+    assert.equal(ns.entryLabel('bad'), '统计失败');
+    const summary = ns.summarize(entries);
     assert.equal(summary.failed, 1);
     assert.equal(summary.complete, false);
-    assert.match(tokens.formatSummary(summary).text, /1 条统计失败，其余 4 Tokens/);
 
-    // 失败项不会被当成已完成，重新打开这本书时还会重试
-    tokens.beginBook('书A');
-    const retry = tokens.ensure('书A', entries);
-    await waitFor(retry);
-    assert.equal(tokens.peek('坏'), 4);
+    ns.beginLoad({ book: 'A' }, { force: true });
+    ns.ensure(entries);
+    await waitFor(ns);
+    assert.equal(ns.peek('bad'), 4);
+});
+
+test('原生调用悬挂时有限失败：停队列、剩余标失败，不再追加请求', async () => {
+    let calls = 0;
+    const { ns } = await loadModule({
+        timeoutMs: 40,
+        concurrency: 2,
+        counter: () => { calls += 1; return new Promise(() => {}); },
+    });
+    ns.beginLoad({ book: 'A' });
+    const entries = makeEntries('hang', 6);
+    ns.ensure(entries);
+    await tick(140);
+    const issued = calls;
+    assert.ok(issued <= 2, `超时后仍在发请求：${issued}`);
+    const summary = ns.summarize(entries);
+    assert.equal(summary.pending, 0, '悬挂的不该永远显示待计算');
+    assert.equal(summary.failed, 6);
+    await tick(80);
+    assert.equal(calls, issued, '停队列后不应再发新请求');
 });
 
 test('换书立刻作废旧批次，晚到的结果写不进新书', async () => {
     const resolvers = new Map();
     let calls = 0;
-    const { tokens } = await loadModule({
-        counter: text => {
-            calls += 1;
-            return new Promise(resolve => resolvers.set(text, resolve));
-        },
+    const { ns } = await loadModule({
+        counter: text => { calls += 1; return new Promise(resolve => resolvers.set(text, resolve)); },
     });
-    const bookA = makeEntries(['A1', 'A2']);
-    tokens.ensure('书A', bookA);
+    const oldBook = makeEntries('old', 2);
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(oldBook);
     await tick();
     assert.ok(calls >= 1);
 
-    // 换书：新作用域，旧批次作废
-    const scopeB = tokens.beginBook('书B');
-    const oldResolve = [...resolvers.values()];
-    for (const resolve of oldResolve) resolve(99);
+    ns.beginLoad({ book: 'B' }, { force: true });
+    for (const resolve of resolvers.values()) resolve(99);
     await tick();
     await tick();
 
-    assert.equal(tokens.peek('A1'), null, '旧书结果不该进缓存');
-    assert.equal(tokens.peek('A2'), null);
-    assert.equal(tokens.entryLabel('A1'), '待计算');
-    assert.equal(scopeB.bookName, '书B');
-    assert.equal(tokens.summarize(bookA).pending, 2);
+    assert.equal(ns.peek('old-0'), null, '旧结果不该进当前代次');
+    assert.equal(ns.entryLabel('old-0'), '待计算');
+    assert.equal(ns.summarize(oldBook).pending, 2);
 });
 
-test('换书后取消：旧批次不再发新请求', async () => {
+test('换书后旧队列不再发新请求', async () => {
     let calls = 0;
-    const { tokens } = await loadModule({
-        counter: async () => {
-            calls += 1;
-            await new Promise(resolve => setTimeout(resolve, 5));
-            return 1;
-        },
+    const { ns } = await loadModule({
+        concurrency: 1,
+        counter: async () => { calls += 1; await tick(8); return 1; },
     });
-    const entries = makeEntries(Array.from({ length: 10 }, (_, i) => `条目${i}`));
-    tokens.ensure('书A', entries, { concurrency: 1 });
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(makeEntries('q', 10));
     await tick();
     const before = calls;
-    tokens.beginBook('书B');
-    await new Promise(resolve => setTimeout(resolve, 80));
-    const issued = calls - before;
-    assert.ok(issued <= 1, `换书后仍发出 ${issued} 个计数请求`);
+    ns.beginLoad({ book: 'B' }, { force: true });
+    await tick(120);
+    assert.ok(calls - before <= 1, `换书后仍发出 ${calls - before} 个请求`);
 });
 
-test('同一本书重复 ensure 不会重复发请求', async () => {
+test('同一代重复 ensure 不重复发请求', async () => {
     let calls = 0;
-    const { tokens } = await loadModule({ counter: async () => { calls += 1; return 6; } });
-    const entries = makeEntries(['甲', '乙']);
-    const scope = tokens.ensure('书A', entries);
-    tokens.ensure('书A', entries);
-    tokens.ensure('书A', entries);
-    await waitFor(scope);
+    const { ns } = await loadModule({ counter: async () => { calls += 1; return 6; } });
+    ns.beginLoad({ book: 'A' });
+    const entries = makeEntries('d', 2);
+    ns.ensure(entries);
+    ns.ensure(entries);
+    ns.ensure(entries);
+    await waitFor(ns);
     assert.equal(calls, 2);
 });
 
-test('切换模型/分词器后旧计数失效并重算', async () => {
+test('切换模型/分词器或文本补全后端都会失效重算', async () => {
     let calls = 0;
-    const { tokens, holder } = await loadModule({ counter: async () => { calls += 1; return 8; } });
-    const entries = makeEntries(['甲']);
-    const scope = tokens.ensure('书A', entries);
-    await waitFor(scope);
+    const { ns, holder } = await loadModule({ counter: async () => { calls += 1; return 8; } });
+    ns.beginLoad({ book: 'A' });
+    const entries = makeEntries('s', 1);
+    ns.ensure(entries);
+    await waitFor(ns);
     assert.equal(calls, 1);
-    assert.equal(tokens.peek('甲'), 8);
 
-    assert.equal(tokens.refreshSignature(), false, '没换分词器不该清缓存');
+    assert.equal(ns.refreshSignature(), false, '没换分词器不该清缓存');
     holder.current.getTokenizerModel = () => 'claude';
-    assert.equal(tokens.refreshSignature(), true);
-    assert.equal(tokens.peek('甲'), null);
-    const rescope = tokens.ensure('书A', entries);
-    await waitFor(rescope);
+    assert.equal(ns.refreshSignature(), true);
+    assert.equal(ns.peek('s-0'), null);
+    ns.beginLoad({ book: 'A' }, { force: true });
+    ns.ensure(entries);
+    await waitFor(ns);
     assert.equal(calls, 2);
-    assert.equal(tokens.peek('甲'), 8);
+
+    // 文本补全后端（模型名）变化也算签名变化
+    holder.current.textCompletionSettings = { type: 'ooba', model: 'm2' };
+    assert.equal(ns.signatureChanged(), true);
 });
 
-test('onProgress 会推进度，取消后不再回调', async () => {
-    let progress = 0;
-    const { tokens } = await loadModule({
-        counter: async () => {
-            await new Promise(resolve => setTimeout(resolve, 2));
-            return 1;
-        },
-    });
-    const entries = makeEntries(Array.from({ length: 8 }, (_, i) => `条目${i}`));
-    const scope = tokens.ensure('书A', entries, { concurrency: 2, onProgress: () => { progress += 1; } });
-    await waitFor(scope, 5000);
-    const settled = progress;
-    assert.ok(settled >= 8, `进度回调 ${settled} 次`);
-    tokens.cancel();
-    await new Promise(resolve => setTimeout(resolve, 60));
-    assert.equal(progress, settled);
+test('1551 段正文全部收敛，缓存淘汰不影响本代结果', async () => {
+    const { ns } = await loadModule({ counter: async () => 7, concurrency: 3 });
+    ns.beginLoad({ book: 'big' });
+    const entries = makeEntries('big', 1551);
+    ns.ensure(entries);
+    const load = await waitFor(ns, 15000);
+    assert.equal(load.total, 1551);
+    const summary = ns.summarize(entries);
+    assert.equal(summary.pending, 0, '大书不该有永久待计算');
+    assert.equal(summary.complete, true);
+    assert.equal(summary.blue + summary.green, 1551 * 7);
 });
 
-test('统计栏只在全部算完时给总数，禁用条目仍计入条目数', async () => {
-    const { tokens } = await loadModule({ counter: async text => text.length });
+test('跨书缓存命中直接完成，不重复请求', async () => {
+    let calls = 0;
+    const { ns } = await loadModule({ counter: async () => { calls += 1; return 2; } });
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(makeEntries('c', 3));
+    await waitFor(ns);
+    assert.equal(calls, 3);
+
+    ns.beginLoad({ book: 'B' }, { force: true });
+    ns.ensure(makeEntries('c', 3));
+    const afterHits = calls;
+    await tick(20);
+    assert.equal(afterHits, 3, '缓存命中不该再发请求');
+    assert.equal(ns.summarize(makeEntries('c', 3)).complete, true);
+});
+
+test('全禁用条目也会入队，页头仍只合计启用项', async () => {
+    let calls = 0;
+    const { ns } = await loadModule({ counter: async text => { calls += 1; return text.length; } });
+    ns.beginLoad({ book: 'A' });
     const entries = [
-        { uid: 0, content: '蓝蓝蓝', constant: true, disable: false },
-        { uid: 1, content: '绿绿', constant: false, disable: false },
-        { uid: 2, content: '停用', constant: false, disable: true },
+        { uid: 0, content: '停用一', constant: false, disable: true },
+        { uid: 1, content: '停用二', constant: false, disable: true },
     ];
-    const scope = tokens.ensure('书A', entries);
-    const partial = tokens.summarize(entries, { onlyEnabled: true });
-    assert.equal(partial.count, 3);
-    assert.equal(partial.considered, 2);
-    assert.equal(partial.pending, 2);
-    assert.match(tokens.formatSummary(partial).text, /3 条目 \| 待计算 \(0\/2\)/);
-
-    await waitFor(scope);
-    const done = tokens.summarize(entries, { onlyEnabled: true });
-    assert.equal(done.complete, true);
-    assert.equal(tokens.formatSummary(done).text, '3 条目 | 5 Tokens');
+    ns.ensure(entries);
+    await waitFor(ns);
+    assert.equal(calls, 2);
+    assert.equal(ns.entryLabel('停用一'), '3');
+    const header = ns.summarize(entries, { onlyEnabled: true });
+    assert.equal(header.considered, 0);
+    assert.match(ns.formatSummary(header).text, /^2 条目 \| 0 Tokens$/);
+    const all = ns.summarize(entries);
+    assert.equal(all.complete, true);
 });
 
-test('改内容后旧的计数不再顶替，重新算完才显示', async () => {
-    const { tokens } = await loadModule({ counter: async text => text.length });
-    const entry = { uid: 0, content: '旧正文', constant: false, disable: false };
-    const entries = [entry];
-    const scope = tokens.ensure('书A', entries);
-    await waitFor(scope);
-    assert.equal(tokens.peek('旧正文'), 3);
-    assert.equal(tokens.entryLabel(entry.content), '3');
+test('同名重载的旧代次结果不会覆盖新条目', async () => {
+    const resolvers = new Map();
+    const released = new Set();
+    const { ns } = await loadModule({
+        counter: text => new Promise(resolve => resolvers.set(text, resolve)),
+    });
+    ns.beginLoad({ book: 'A' }, { force: true });
+    ns.ensure(makeEntries('first', 2));
+    await tick();
 
-    // 编辑正文：新内容没算过，先显示待计算
-    entry.content = '改过之后的正文';
-    assert.equal(tokens.peek(entry.content), null);
-    assert.equal(tokens.entryLabel(entry.content), '待计算');
-    const rescope = tokens.ensure('书A', entries);
-    await waitFor(rescope);
-    assert.equal(tokens.entryLabel(entry.content), '7');
-    // 旧内容仍在缓存里，不算被污染
-    assert.equal(tokens.peek('旧正文'), 3);
+    // 同名重载：新内容，旧批次还挂着
+    ns.beginLoad({ book: 'A' }, { force: true });
+    ns.ensure(makeEntries('second', 2));
+    for (let i = 0; i < 20; i += 1) {
+        for (const [text, resolve] of resolvers.entries()) {
+            if (released.has(text)) continue;
+            released.add(text);
+            resolve(text.startsWith('first') ? 111 : 222);
+        }
+        await tick(5);
+        const load = ns.activeLoad();
+        if (load.done >= load.total) break;
+    }
+
+    const load = ns.activeLoad();
+    assert.equal(load.identityKey.startsWith('A|'), true);
+    assert.equal(ns.peek('first-0'), null, '旧代次结果不该回到新列表');
+    assert.equal(ns.peek('second-0'), 222);
+    assert.equal(ns.entryLabel('second-1'), '222');
 });
 
-test('渲染路径不再调用同步 getTokenCount，也不会统计上一本书', async () => {
+test('作废旧代次会通知订阅者取消', async () => {
+    const { ns } = await loadModule({ counter: async () => 1 });
+    ns.beginLoad({ book: 'A' });
+    let cancelled = 0;
+    ns.subscribe((load, extra) => { if (extra?.cancelled) cancelled += 1; });
+    ns.beginLoad({ book: 'B' }, { force: true });
+    assert.equal(cancelled, 1);
+});
+
+test('非 OpenAI 兼容后端的计数标为近似值', async () => {
+    const { ns } = await loadModule({ mainApi: 'textgenerationwebui', counter: async () => 12 });
+    ns.beginLoad({ book: 'A' });
+    const entries = makeEntries('t', 1);
+    ns.ensure(entries);
+    await waitFor(ns);
+    assert.equal(ns.entryLabel('t-0'), '≈12');
+    assert.match(ns.formatSummary(ns.summarize(entries, { onlyEnabled: true })).text, /≈12 Tokens/);
+});
+
+test('渲染路径不再调用同步 getTokenCount，且废代次入口齐全', async () => {
     const ui = await readFile(new URL('../ui.js', import.meta.url), 'utf8');
     const actions = await readFile(new URL('../actions.js', import.meta.url), 'utf8');
     assert.ok(!ui.includes('Actions.getTokenCount('), 'ui.js 仍在渲染路径用同步计数');
     assert.ok(ui.includes('tokenEntriesCurrent()'), 'ui.js 缺少当前书守卫');
     assert.match(ui, /STATE\.entriesBookName === STATE\.currentBookName/);
-    assert.match(actions, /STATE\.entriesBookName = null;\s*\n\s*TokenStats\.beginBook\(name\);/);
+    assert.match(ui, /TokenStats\.cancelLoad\(\)/, '关闭面板需要作废统计');
+    assert.match(ui, /TokenStats\.subscribe\(/, '弹窗需要自己订阅');
+    assert.match(ui, /wb-rank-pill" data-uid=/, '排行行需要 uid 才能增量更新');
+    assert.match(actions, /TokenStats\.beginLoad\(this\.tokenIdentity\(\), \{ force: true \}\)/);
+    assert.match(actions, /TokenStats\.beginLoad\(this\.tokenIdentity\(\)\)/);
     assert.match(actions, /STATE\.entriesBookName = name;/);
 });

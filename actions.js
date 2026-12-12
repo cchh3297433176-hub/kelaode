@@ -69,10 +69,19 @@ export const Actions = {
             }
             this.loadBook(name);
         });
-        es.on(et.CHAT_CHANGED, () => { if (document.getElementById(CONFIG.id)) this.refreshAllContext(); });
+        es.on(et.CHAT_CHANGED, () => {
+            if (document.getElementById(CONFIG.id)) {
+                // 换聊天：身份变了就作废旧代次的统计
+                TokenStats.beginLoad(this.tokenIdentity());
+                this.refreshAllContext();
+            }
+        });
         es.on(et.CHARACTER_SELECTED, () => {
             setTimeout(() => {
-                if (document.getElementById(CONFIG.id)) this.refreshAllContext();
+                if (document.getElementById(CONFIG.id)) {
+                    TokenStats.beginLoad(this.tokenIdentity());
+                    this.refreshAllContext();
+                }
             }, 100);
         });
         es.on(et.CHARACTER_EDITED, () => { if (document.getElementById(CONFIG.id)) this.refreshAllContext(); });
@@ -80,6 +89,19 @@ export const Actions = {
         STATE.isInitialized = true;
         await this.refreshAllContext();
         logger.info("Initialization complete.");
+    },
+
+    /**
+     * 统计代次的身份：书 + 角色/群 + 聊天。任一项变化都算新一代。
+     */
+    tokenIdentity() {
+        const context = getContext();
+        return {
+            book: STATE.currentBookName,
+            charId: context?.characterId ?? null,
+            groupId: context?.groupId ?? null,
+            chatId: context?.chatId ?? null,
+        };
     },
 
     async refreshAllContext() {
@@ -178,9 +200,9 @@ export const Actions = {
         if (!name) return;
         await this.flushPendingSave();
         STATE.currentBookName = name;
-        // 换书节点上立刻作废旧书的统计批次，避免把上一本的计数算进来
+        // 换书节点上立刻作废旧书的统计批次，避免把上一本的计数算进来；同名重载算新一代
         STATE.entriesBookName = null;
-        TokenStats.beginBook(name);
+        TokenStats.beginLoad(this.tokenIdentity(), { force: true });
         document.getElementById('wb-regex-editor')?.replaceChildren();
 
         try {
@@ -476,6 +498,7 @@ export const Actions = {
                 STATE.currentBookName = null;
                 STATE.entries = [];
                 STATE.entriesBookName = null;
+                TokenStats.cancelLoad();
             }
             await this.refreshAllContext();
             STATE.isManageDirty = true;
@@ -647,6 +670,7 @@ export const Actions = {
             STATE.currentBookName = null;
             STATE.entries = [];
             STATE.entriesBookName = null;
+            TokenStats.cancelLoad();
             await this.refreshAllContext();
             await this.init(); 
         } catch (e) { toastr.error("删除失败: " + e.message); }
