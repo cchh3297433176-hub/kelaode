@@ -8,6 +8,7 @@ import { API, setCharBindings, charSetAuxWorlds } from './api.js';
 import { UI } from './ui.js';
 import { logger } from './logger.js';
 import { EntryWrites } from './worldbook-write-guard.js';
+import { isSelfWrite } from './worldbook-io.js';
 import { TokenStats } from './worldbook-tokens.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
 import { confirmBookUpdate, pickUpdateBook, requestRegexSync, saveBookChecked, updateBook, withWorldbookWriteLock } from './worldbook-regex.js';
@@ -53,7 +54,22 @@ export const Actions = {
             );
             this.lastSaveError = null;
             // ok=false 表示目标书已经不在了：不重试、也不重建
-            return result?.ok !== false;
+            if (result?.ok === false) return false;
+            if (result?.conflicts?.length) {
+                // 两边都改过的字段保留磁盘版本：不静默覆盖别的页面，也不假装保存成功
+                const fields = new Set(result.conflicts.flatMap(item => item.fields));
+                toastr.warning(`有 ${result.conflicts.length} 条条目已在别处被修改或删除，保留了磁盘上的版本`);
+                logger.warn('条目保存存在外部改动', {
+                    book: pending.book,
+                    uids: result.conflicts.map(item => item.uid),
+                    fields: [...fields],
+                });
+                if (STATE.currentBookName === pending.book) {
+                    try { await this.loadBook(pending.book); }
+                    catch (error) { logger.warn('外部改动后重载失败', error); }
+                }
+            }
+            return true;
         } catch (error) {
             // 放回去：失败后还能重试，编辑不丢
             if (!pendingEntryWrite) pendingEntryWrite = pending;
@@ -167,6 +183,8 @@ export const Actions = {
         });
         es.on(et.WORLDINFO_UPDATED, (name, data) => {
             if (STATE.currentBookName !== name) return;
+            // 自己刚写完的那一份：面板里已经是磁盘上的内容，不必再整本重载
+            if (isSelfWrite(name)) return;
             if (STATE.editLock) {
                 // 编辑锁开启中：先记下有更新待应用，暂不刷新/重排，避免打断正在编辑的输入框
                 STATE.pendingReload = true;
@@ -539,10 +557,16 @@ export const Actions = {
     },
 
     /**
-     * 增删复制前先把待保存的编辑落盘，再复核版本：
-     * 否则旧列表会在随后的重载里把刚做的增删覆盖回去。
+     * 增删复制前先把待保存的编辑落盘，再复核「还是不是刚才那本书」：
+     * 凭据必须在动手之前抓，flush 之后只做复核——等待期间切了书就取消这次结构操作，
+     * 已经发出的那笔编辑仍按原书落盘，不会被取消，也不会落到新选中的书。
      */
     async settleBeforeStructureChange(origin) {
+        const token = EntryWrites.capture();
+        if (!token) {
+            this.rejectEntryWrite(origin);
+            return null;
+        }
         try {
             await this.flushPendingSave();
         } catch {
@@ -550,25 +574,27 @@ export const Actions = {
             toastr.error('条目尚未保存，操作已取消');
             return null;
         }
-        return this.verifiedEntryTarget(origin);
+        const verified = this.verifiedEntryTarget(origin, token);
+        if (!verified) {
+            toastr.warning('已切换到其他世界书，这次操作没有执行');
+            return null;
+        }
+        return verified;
     },
 
     async addNewEntry() {
         const target = await this.settleBeforeStructureChange('create-entry');
-        if (!target) {
-            this.rejectEntryWrite('create-entry');
-            return false;
-        }
-        const entries = target.entries;
-        const maxUid = entries.reduce((max, e) => Math.max(max, Number(e.uid) || 0), -1);
-        const newUid = maxUid + 1;
+        if (!target) return false;
 
         const newEntry = {
-            uid: newUid,
             comment: '新建条目', disable: false, content: '',
             constant: true, key: [], order: 0, position: 0, depth: 4, probability: 100, selective: true
         };
-        const written = await withWorldbookWriteLock(() => API.createEntry(target.book, [newEntry]));
+        // 排队到真正执行时再复核一次：这期间切书就不写
+        const written = await withWorldbookWriteLock(() => {
+            if (!EntryWrites.stillOwned(target)) return false;
+            return API.createEntry(target.book, [newEntry]);
+        });
         // 写入期间被换书的话，不把用户拽回原来的书
         if (written !== false && EntryWrites.stillOwned(target)) await this.loadBook(target.book);
         return written !== false;
@@ -577,32 +603,28 @@ export const Actions = {
     async deleteEntry(uid) {
         if (!confirm("确定要删除此条目吗？")) return false;
         const target = await this.settleBeforeStructureChange('delete-entry');
-        if (!target) {
-            this.rejectEntryWrite('delete-entry');
-            return false;
-        }
-        const written = await withWorldbookWriteLock(() => API.deleteEntries(target.book, [uid]));
+        if (!target) return false;
+        const written = await withWorldbookWriteLock(() => {
+            if (!EntryWrites.stillOwned(target)) return false;
+            return API.deleteEntries(target.book, [uid]);
+        });
         if (written !== false && EntryWrites.stillOwned(target)) await this.loadBook(target.book);
         return written !== false;
     },
 
     async duplicateEntry(uid) {
         const target = await this.settleBeforeStructureChange('duplicate-entry');
-        if (!target) {
-            this.rejectEntryWrite('duplicate-entry');
-            return false;
-        }
+        if (!target) return false;
         const original = target.entries.find(e => e.uid === uid);
         if (!original) return false;
 
-        const maxUid = target.entries.reduce((max, e) => Math.max(max, Number(e.uid) || 0), -1);
-        const newUid = maxUid + 1;
-
         const copy = structuredClone(original);
-        copy.uid = newUid;
         copy.comment = `${original.comment || '条目'} (副本)`;
 
-        const written = await withWorldbookWriteLock(() => API.createEntry(target.book, [copy]));
+        const written = await withWorldbookWriteLock(() => {
+            if (!EntryWrites.stillOwned(target)) return false;
+            return API.createEntry(target.book, [copy]);
+        });
         if (written !== false && EntryWrites.stillOwned(target)) {
             await this.loadBook(target.book);
             toastr.success("已复制条目");

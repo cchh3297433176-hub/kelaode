@@ -5,6 +5,7 @@ import { getCharaFilename } from '../../../utils.js';
 import { world_info, world_names, selected_world_info } from '../../../world-info.js';
 import { CONFIG, STATE } from './state.js';
 import { logger } from './logger.js';
+import { forgetBook, readBookFromDisk, stableStringify, writeBookChecked } from './worldbook-io.js';
 
 /**
  * [兼容性 Polyfill] 更新角色主要世界书
@@ -304,7 +305,14 @@ export const API = {
     },
 
     async loadBook(name) {
-        const data = await getContext().loadWorldInfo(name);
+        let data = null;
+        try {
+            // 权威读取：换书时看到的是磁盘上的当前内容，而不是这一页可能过期的缓存
+            data = await readBookFromDisk(name);
+        } catch (error) {
+            logger.warn('权威读取失败，退回宿主缓存', { book: name, error: String(error?.message || error) });
+        }
+        if (!data) data = await getContext().loadWorldInfo(name);
         if (!data) throw new Error(`Worldbook ${name} not found`);
 
         const safeEntries = data.entries ? structuredClone(data.entries) : {};
@@ -315,6 +323,7 @@ export const API = {
     /**
      * 整表保存。默认不允许把已经删掉的书重新建出来：
      * 迟到的旧列表不能凭一次保存凭空复活一本书。
+     * 基准取磁盘上的当前内容，不再用客户端缓存里的旧快照。
      */
     async saveBookEntries(name, entriesArray, { allowCreate = false } = {}) {
         if (!name || !Array.isArray(entriesArray)) {
@@ -322,74 +331,130 @@ export const API = {
             return false;
         }
 
-        const oldData = await getContext().loadWorldInfo(name);
-        if (!oldData && !allowCreate) {
+        const diskData = await readBookFromDisk(name);
+        if (!diskData && !allowCreate) {
             logger.warn(`Save aborted: "${name}" 已不存在，不重建`);
             return false;
         }
-        const base = oldData || { entries: {} };
-        const newEntriesObj = {};
+        const base = diskData || { entries: {} };
+        const newEntriesObj = { ...(base.entries || {}) };
 
         entriesArray.forEach(entry => {
-            const uid = entry.uid;
-            const oldEntry = (base.entries && base.entries[uid]) ? base.entries[uid] : {};
+            const uid = Number(entry.uid);
+            if (!Number.isFinite(uid)) return;
+            const oldEntry = newEntriesObj[uid] || {};
             const safeEntry = structuredClone(entry);
             newEntriesObj[uid] = { ...oldEntry, ...safeEntry };
         });
 
-        const newData = { ...base, entries: newEntriesObj };
-        await getContext().saveWorldInfo(name, newData, false);
+        await writeBookChecked(name, { ...base, entries: newEntriesObj });
         return true;
     },
 
     /**
-     * 只把「改动过的字段」合并回磁盘上的当前内容：
-     * 不新增、不删除条目，旧列表不会覆盖这期间的增删和外部更新。
-     * 返回 { ok, changed }：目标书没了 ok=false；没有字段变化 changed=0。
+     * 只把「改动过的字段」三方合并回磁盘上的当前内容：
+     * 改前快照 = 加载时看到的样子，磁盘 = 权威当前内容，改后 = 面板里的样子。
+     * 只有自己改过、磁盘没动过的字段才写；两边都改过的保留磁盘版本并报冲突。
+     * 返回 { ok, changed, conflicts }：目标书没了 ok=false。
      */
     async saveEntryDiff(name, before, after) {
-        if (!name || !Array.isArray(after)) return { ok: false, changed: 0 };
-        const data = await getContext().loadWorldInfo(name);
+        if (!name || !Array.isArray(after)) return { ok: false, changed: 0, conflicts: [] };
+        const data = await readBookFromDisk(name);
         if (!data) {
             logger.warn(`Save aborted: "${name}" 已不存在`);
-            return { ok: false, changed: 0 };
+            return { ok: false, changed: 0, conflicts: [] };
         }
         const beforeByUid = new Map((before || []).map(item => [Number(item.uid), item]));
-        const diskEntries = data.entries || {};
+        const diskEntries = { ...(data.entries || {}) };
         let touched = 0;
+        const conflicts = [];
 
         for (const entry of after) {
             const uid = Number(entry.uid);
             const disk = diskEntries[uid];
-            // 已经被删掉的条目不再写回；磁盘上新增的条目这里不碰
-            if (!disk) continue;
-            const prev = beforeByUid.get(uid);
+            const prev = beforeByUid.get(uid) || {};
+            // 磁盘上已经没有这条：这一格在本页改过，就报「已在别处删除」，不偷偷丢掉
+            if (!disk) {
+                const changedByMe = Object.entries(entry)
+                    .some(([field, value]) => field !== 'uid' && JSON.stringify(value) !== JSON.stringify(prev[field]));
+                if (changedByMe) conflicts.push({ uid, fields: [], deleted: true });
+                continue;
+            }
             const patch = {};
+            const conflicted = [];
             for (const [field, value] of Object.entries(entry)) {
                 if (field === 'uid') continue;
-                if (!prev || JSON.stringify(prev[field]) !== JSON.stringify(value)) patch[field] = value;
+                const mine = JSON.stringify(value);
+                const base = JSON.stringify(prev[field]);
+                const theirs = JSON.stringify(disk[field]);
+                if (mine === base) continue;                  // 这次没改这个字段
+                if (theirs === mine) continue;                // 两边改成一样
+                if (theirs === base) { patch[field] = value; continue; }  // 只有我改了
+                conflicted.push(field);                       // 两边都改了，保留磁盘版本
             }
             const fields = Object.keys(patch);
-            if (fields.length === 0) continue;
-            diskEntries[uid] = { ...disk, ...structuredClone(patch) };
-            touched += 1;
+            if (fields.length) {
+                diskEntries[uid] = { ...disk, ...structuredClone(patch) };
+                touched += 1;
+            }
+            if (conflicted.length) conflicts.push({ uid, fields: conflicted });
         }
 
-        if (!touched) return { ok: true, changed: 0 };
-        await getContext().saveWorldInfo(name, { ...data, entries: diskEntries }, false);
-        return { ok: true, changed: touched };
+        if (!touched) return { ok: true, changed: 0, conflicts };
+        await writeBookChecked(name, { ...data, entries: diskEntries });
+        return { ok: true, changed: touched, conflicts };
     },
 
+    /**
+     * 新增条目：uid 按磁盘上的当前最大值往下排，不再按面板里那份旧列表算。
+     * 返回真正写入的条目数组，失败返回 false。
+     */
     async createEntry(name, newEntriesArray) {
-        const currentEntries = await this.loadBook(name);
-        const combined = [...newEntriesArray, ...currentEntries];
-        return this.saveBookEntries(name, combined);
+        const diskData = await readBookFromDisk(name);
+        if (!diskData) {
+            logger.warn(`Create aborted: "${name}" 已不存在`);
+            return false;
+        }
+        const entries = { ...(diskData.entries || {}) };
+        let maxUid = -1;
+        for (const [key, raw] of Object.entries(entries)) {
+            const value = Number(raw?.uid);
+            maxUid = Math.max(maxUid, Number.isFinite(value) ? value : Number(key) || 0);
+        }
+        const added = [];
+        for (const raw of newEntriesArray) {
+            maxUid += 1;
+            const entry = structuredClone(raw);
+            entry.uid = maxUid;
+            entries[maxUid] = entry;
+            added.push(entry);
+        }
+        if (!added.length) return false;
+        await writeBookChecked(name, { ...diskData, entries });
+        return added;
     },
 
+    /**
+     * 删除条目：同样以磁盘为基准，另一页面新增的条目不会被带着丢掉。
+     */
     async deleteEntries(name, uidsToDelete) {
-        let currentEntries = await this.loadBook(name);
-        currentEntries = currentEntries.filter(e => !uidsToDelete.includes(e.uid));
-        return this.saveBookEntries(name, currentEntries);
+        const diskData = await readBookFromDisk(name);
+        if (!diskData) {
+            logger.warn(`Delete aborted: "${name}" 已不存在`);
+            return false;
+        }
+        const entries = { ...(diskData.entries || {}) };
+        let removed = 0;
+        for (const uid of uidsToDelete || []) {
+            const key = String(uid);
+            if (Object.prototype.hasOwnProperty.call(entries, key)) {
+                delete entries[key];
+                removed += 1;
+            }
+        }
+        if (!removed) return true;
+        await writeBookChecked(name, { ...diskData, entries });
+        return true;
     },
 
     async getAllBoundBookNames(forceRefresh = false) {
@@ -497,7 +562,7 @@ export const API = {
     },
 
     async createWorldbook(name) {
-        await getContext().saveWorldInfo(name, { entries: {} }, true);
+        await writeBookChecked(name, { entries: {} }, { verify: false });
         await getContext().updateWorldInfoList();
     },
     async deleteWorldbook(name) {
@@ -507,6 +572,7 @@ export const API = {
             body: JSON.stringify({ name }),
         });
         if (!response.ok) throw new Error('删除世界书失败（HTTP ' + response.status + '）');
+        forgetBook(name);
         await getContext().updateWorldInfoList();
         invalidateBoundBooksCache();
     },
@@ -515,7 +581,7 @@ export const API = {
         const originalContext = getContext();
         const originalAvatar = originalContext.characters[originalContext.characterId]?.avatar;
         const originalChat = originalContext.chatId;
-        const data = await originalContext.loadWorldInfo(oldName);
+        const data = await readBookFromDisk(oldName);
         if (data) {
             // Show loading overlay
             const loader = document.createElement('div');
@@ -532,11 +598,8 @@ export const API = {
                 const { saveBookChecked } = await import('./worldbook-regex.js');
                 await saveBookChecked(newName, data);
                 const context = getContext();
-                const verification = await fetch('/api/worldinfo/get', {
-                    method: 'POST', headers: context.getRequestHeaders(),
-                    body: JSON.stringify({ name: newName }),
-                });
-                if (!verification.ok || JSON.stringify(await verification.json()) !== JSON.stringify(data)) {
+                const verification = await readBookFromDisk(newName);
+                if (!verification || stableStringify(verification) !== stableStringify(data)) {
                     throw new Error('新书未通过读回核对，已保留原书');
                 }
 

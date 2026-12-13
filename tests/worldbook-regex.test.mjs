@@ -75,6 +75,9 @@ async function runtime() {
         '../../regex/engine.js': { SCRIPT_TYPES: { GLOBAL: 'global', SCOPED: 'scoped', PRESET: 'preset' }, getScriptsByType: () => state.settings.regex, saveScriptsByType() {}, getCurrentPresetAPI() {}, getCurrentPresetName() {} },
         './api.js': { API: { getAllBookNames: async () => Object.keys(state.books), getGlobalBindings: async () => state.globals, getCharBindings: async () => state.character, getChatBinding: async () => state.chat } },
         './state.js': { STATE: {} },
+        './worldbook-io.js': {
+            writeBookChecked: async (name, data) => { state.books[name] = structuredClone(data); return true; },
+        },
     };
     const modules = new Map();
     for (const [name, exports] of Object.entries(bindings)) modules.set(name, new vm.SyntheticModule(Object.keys(exports), function () {

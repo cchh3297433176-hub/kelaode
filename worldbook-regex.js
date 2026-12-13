@@ -4,6 +4,7 @@ import { worldInfoCache, world_names } from '../../../world-info.js';
 import { power_user } from '../../../power-user.js';
 import { SCRIPT_TYPES, getScriptsByType, saveScriptsByType, getCurrentPresetAPI, getCurrentPresetName } from '../../regex/engine.js';
 import { API } from './api.js';
+import { writeBookChecked } from './worldbook-io.js';
 import { STATE } from './state.js';
 import { regexWorldbookNames } from './worldbook-chat.js';
 import { OWNER_KEY, readBundle, writeBundle, normalizeRegex, parseRegexImport, isManaged, runtimeCopies, replaceManaged, createRegexId } from './worldbook-regex-core.js';
@@ -206,18 +207,8 @@ function queueWrite(operation) {
 export { queueWrite as withWorldbookWriteLock };
 
 export async function saveBookChecked(name, data) {
-    const response = await fetch('/api/worldinfo/edit', {
-        method: 'POST',
-        headers: getContext().getRequestHeaders(),
-        body: JSON.stringify({ name, data }),
-    });
-    if (!response.ok) throw new Error(`保存世界书失败（HTTP ${response.status}）`);
-    worldInfoCache.set(name, data);
-    try {
-        await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
-    } catch (error) {
-        console.warn('[世界书正则] 已保存，更新通知失败', error);
-    }
+    // 与世界书条目写入共用同一条受检出口：等原生接口返回、看状态、对齐缓存、回读核对
+    return writeBookChecked(name, data);
 }
 
 export function updateBook(name, update) {
