@@ -206,6 +206,8 @@ export const UI = {
             </div>
         `;
         document.body.appendChild(panel);
+        // 面板自己的 document 监听器统一随面板关闭解绑，避免每次开面板留一份闭包
+        this._panelAbort = typeof AbortController === 'function' ? new AbortController() : null;
 
         const $ = (sel) => panel.querySelector(sel);
         const $$ = (sel) => panel.querySelectorAll(sel);
@@ -219,7 +221,8 @@ export const UI = {
                 const openDropdowns = document.querySelectorAll('.wb-menu-dropdown.show, .wb-gr-dropdown.show');
 
                 if (subOverlays.length > 0 || openDropdowns.length > 0) {
-                    // 有关闭子弹窗或下拉菜单，只关闭这些
+                    // 有关闭子弹窗或下拉菜单，只关闭这些；分析弹窗要先退订再移除
+                    this._closeAnalysisModal?.();
                     subOverlays.forEach(el => el.remove());
                     openDropdowns.forEach(el => el.classList.remove('show'));
                 } else {
@@ -236,14 +239,20 @@ export const UI = {
         $('#wb-close').onclick = async () => {
             try {
                 await Actions.flushPendingSave();
-                document.removeEventListener('keydown', escHandler);
-                // 关闭面板即作废本轮统计，不再为看不见的列表发请求
-                TokenStats.cancelLoad();
-                EntryWrites.invalidate();
-                this._tokenElMap = null;
-                panel.remove();
-                document.body.classList.remove('kl-legacy-dark', 'kl-legacy-light');
-            } catch { toastr.error('世界书保存失败，请重试后关闭'); }
+            } catch {
+                toastr.error('世界书保存失败，请重试后关闭');
+                return;
+            }
+            document.removeEventListener('keydown', escHandler);
+            this._closeAnalysisModal?.();
+            // 面板级 document 监听随面板一起解绑
+            this._panelAbort?.abort();
+            // 关闭面板即作废本轮统计，不再为看不见的列表发请求
+            TokenStats.cancelLoad();
+            EntryWrites.invalidate();
+            this._tokenElMap = null;
+            panel.remove();
+            document.body.classList.remove('kl-legacy-dark', 'kl-legacy-light');
         };
         $$('.wb-tab').forEach(el => el.onclick = () => Actions.switchView(el.dataset.tab));
         $('#btn-wb-layout').onclick = async () => {
@@ -375,7 +384,7 @@ export const UI = {
         document.addEventListener('click', (e) => {
             if (menuDropdown.classList.contains('show') && !menuTrigger.contains(e.target) && !menuDropdown.contains(e.target)) menuDropdown.classList.remove('show');
             if (analysisMenu.classList.contains('show') && !analysisBtn.contains(e.target) && !analysisMenu.contains(e.target)) analysisMenu.classList.remove('show');
-        });
+        }, this._panelAbort ? { signal: this._panelAbort.signal } : undefined);
 
         const fileInput = $('#wb-import-file');
         fileInput.onchange = (e) => {
@@ -791,7 +800,7 @@ export const UI = {
                 }
             };
             inputEl.oninput = applyFilters;
-            document.addEventListener('click', (e) => { if (!dom.contains(e.target)) dropEl.classList.remove('show'); });
+            document.addEventListener('click', (e) => { if (!dom.contains(e.target)) dropEl.classList.remove('show'); }, this._panelAbort ? { signal: this._panelAbort.signal } : undefined);
             refresh();
         };
 
@@ -1002,7 +1011,7 @@ export const UI = {
         inputEl.oninput = applyFilters;
         document.addEventListener('click', (e) => {
             if (!dom.contains(e.target)) dropEl.classList.remove('show');
-        });
+        }, this._panelAbort ? { signal: this._panelAbort.signal } : undefined);
 
         updateDisplay();
     },
@@ -1061,6 +1070,17 @@ export const UI = {
     },
 
     /**
+     * 角标的文本和 dataset 必须一起更新：只改其中一个，下一次增量刷新会误判成「没变化」。
+     */
+    setTokenLabel(el, label) {
+        if (!el) return false;
+        let changed = false;
+        if (el.dataset.wbToken !== label) { el.dataset.wbToken = label; changed = true; }
+        if (el.textContent !== label) { el.textContent = label; changed = true; }
+        return changed;
+    },
+
+    /**
      * 只更新已算完且变化的角标；没算完的保持「待计算」，不写估算值。
      */
     applyTokenLabels() {
@@ -1070,11 +1090,7 @@ export const UI = {
         STATE.entries.forEach(entry => {
             const el = map.get(entry.uid);
             if (!el) return;
-            const label = this.entryTokenLabel(entry);
-            if (el.dataset.wbToken === label) return;
-            el.dataset.wbToken = label;
-            el.textContent = label;
-            changed += 1;
+            if (this.setTokenLabel(el, this.entryTokenLabel(entry))) changed += 1;
         });
         return changed;
     },
@@ -1172,7 +1188,7 @@ export const UI = {
         }
 
         const tokenEl = card.querySelector('.wb-token-display');
-        if (tokenEl) tokenEl.textContent = this.entryTokenLabel(entry);
+        if (tokenEl) this.setTokenLabel(tokenEl, this.entryTokenLabel(entry));
         const warnContainer = card.querySelector('.wb-warning-container');
         if (warnContainer) {
             const showWarning = entry.disable === false && entry.constant === false && !(entry.key?.length > 0);
@@ -1351,6 +1367,11 @@ export const UI = {
     },
 
     openContentPopup(entry, triggerBtn) {
+        // 打开时就锁定这本书和这份列表：排队期间换书，保存直接作废，草稿留在弹窗里
+        const writeToken = EntryWrites.capture();
+        if (!writeToken) return toastr.warning('世界书正在加载，完成后再编辑正文');
+        if (writeToken.entries !== STATE.entries) return toastr.warning('列表已切换，请重新打开条目');
+
         const old = document.getElementById('wb-content-popup-overlay');
         if (old) old.remove();
 
@@ -1381,11 +1402,16 @@ export const UI = {
         const close = () => overlay.remove();
         popup.querySelector('.btn-cancel').onclick = close;
         popup.querySelector('.btn-save').onclick = () => {
-            Actions.updateEntry(entry.uid, d => d.content = tempContent);
+            // 正文和关键词一次写入，凭据在提交时统一复核；失效就保持弹窗打开、草稿还在
             const finalKeys = tempKeys.replace(/，/g, ',').split(',').map(s => s.trim()).filter(Boolean);
-            Actions.updateEntry(entry.uid, d => { d.key = finalKeys; });
-            this.updateCardStatus(entry.uid);
-            this.renderGlobalStats();
+            const applied = Actions.applyEntryDraft(writeToken, entry.uid, {
+                content: tempContent,
+                key: finalKeys,
+            });
+            if (!applied) {
+                toastr.warning('这本世界书已经切换或更新，草稿还在，关闭后重新打开再保存');
+                return;
+            }
             close();
         };
         overlay.onclick = (e) => { if (e.target === overlay) close(); };
@@ -1926,6 +1952,8 @@ export const UI = {
         document.body.appendChild(overlay);
 
         const bodyEl = overlay.querySelector('#wb-sort-body');
+        // order 只存在弹窗的私有表里：取消/关窗都不碰真实列表，确认时才应用
+        const orderMap = new Map();
         const isDark = () => document.body.classList.contains('kl-legacy-dark');
         const getBg = (i) => isDark() ? `hsl(${(i * 137.5) % 360}, 20%, 18%)` : `hsl(${(i * 137.5) % 360}, 70%, 95%)`;
         const getBdr = (i) => isDark() ? `hsl(${(i * 137.5) % 360}, 40%, 28%)` : `hsl(${(i * 137.5) % 360}, 60%, 80%)`;
@@ -1962,26 +1990,34 @@ export const UI = {
             }).join('');
 
             listEl.innerHTML = itemsHtml;
-            this.initSortableGroup(listEl, key);
+            this.initSortableGroup(listEl, key, orderMap);
             bodyEl.appendChild(container);
         });
 
-        overlay.querySelector('#wb-sort-close').onclick = () => overlay.remove();
-        overlay.querySelector('#wb-sort-cancel').onclick = () => overlay.remove();
-        overlay.querySelector('#wb-sort-save').onclick = async () => {
-            const saved = await Actions.saveEntryOrder(writeToken);
+        const disposeModal = () => {
+            document.body.style.overflow = '';
             overlay.remove();
-            if (saved) toastr.success('排序已保存');
+        };
+        overlay.querySelector('#wb-sort-close').onclick = disposeModal;
+        overlay.querySelector('#wb-sort-cancel').onclick = disposeModal;
+        overlay.querySelector('#wb-sort-save').onclick = async () => {
+            const saved = await Actions.saveEntryOrder(writeToken, orderMap);
+            if (saved) {
+                disposeModal();
+                toastr.success('排序已保存');
+                return;
+            }
+            // 凭据失效：弹窗留着，用户可以关掉重新打开
+            toastr.warning('这本世界书已经切换或更新，排序未保存');
         };
     },
 
-    initSortableGroup(listEl, groupKey) {
+    initSortableGroup(listEl, groupKey, orderMap = new Map()) {
         const updateOrder = () => {
             [...listEl.querySelectorAll('.wb-sort-item')].forEach((el, idx) => {
                 const newOrder = idx + 1;
                 el.querySelector('.wb-sort-item-order').textContent = newOrder;
-                const entry = STATE.entries.find(e => e.uid === Number(el.dataset.uid));
-                if (entry) { entry.order = newOrder; }
+                orderMap.set(Number(el.dataset.uid), newOrder);
             });
         };
 
@@ -2066,11 +2102,12 @@ export const UI = {
         }, { passive: false });
 
         const endDrag = () => {
-            if (touchTimer) clearTimeout(touchTimer);
+            if (touchTimer) { clearTimeout(touchTimer); touchTimer = null; }
+            if (rAF) { cancelAnimationFrame(rAF); rAF = null; }
             if (touchItem) {
                 touchItem.classList.remove('mobile-dragging');
                 touchItem = null;
-                document.body.style.overflow = ''; 
+                document.body.style.overflow = '';
                 updateOrder();
             }
         };
@@ -2109,6 +2146,8 @@ export const UI = {
             const targetEntries = showAll ? sourceEntries : sourceEntries.filter(e => e.disable === false);
             let allEnabledTokens = 0, allDisabledTokens = 0;
             let pendingTokens = 0, failedTokens = 0;
+            // 所选范围自己的口径：失败数不再拿全书来卡
+            let scopePending = 0, scopeFailed = 0, scopeApproximate = false;
             sourceEntries.forEach(entry => {
                 const t = TokenStats.peek(entry.content);
                 if (typeof t === 'number') {
@@ -2128,10 +2167,16 @@ export const UI = {
                 if (isBlue) { blueCount++; } else { greenCount++; }
                 if (typeof t === 'number') {
                     if (isBlue) { blueTokens += t; } else { greenTokens += t; }
+                    if (TokenStats.isApproximate(entry.content)) scopeApproximate = true;
+                } else if (TokenStats.hasFailed(entry.content)) {
+                    scopeFailed += 1;
+                } else {
+                    scopePending += 1;
                 }
                 rankList.push({
                     name: entry.comment || '未命名',
                     tokens: t,
+                    approximate: typeof t === 'number' && TokenStats.isApproximate(entry.content),
                     failed: TokenStats.hasFailed(entry.content),
                     isBlue,
                     isDisabled: !!entry.disable,
@@ -2148,14 +2193,17 @@ export const UI = {
             return {
                 sourceEntries, targetEntries,
                 allEnabledTokens, allDisabledTokens, pendingTokens, failedTokens,
-                statsReady: pendingTokens === 0 && failedTokens === 0,
+                // 失败也是已落定的结果：只有还在算的才挡合计
+                scopePending, scopeFailed, scopeApproximate,
+                statsReady: scopePending === 0,
                 blueTokens, greenTokens, blueCount, greenCount, rankList,
             };
         };
 
         const valueText = (item) => {
-            if (typeof item.tokens === 'number') return String(item.tokens);
-            return item.failed ? TOKEN_ERROR_TEXT : TOKEN_PENDING_TEXT;
+            if (typeof item.tokens !== 'number') return item.failed ? TOKEN_ERROR_TEXT : TOKEN_PENDING_TEXT;
+            if (item.tokens === 0) return '0';
+            return item.approximate ? `≈${item.tokens}` : String(item.tokens);
         };
 
         const build = () => {
@@ -2179,9 +2227,13 @@ export const UI = {
             const blueCountPercent = totalCount > 0 ? (data.blueCount / totalCount * 100).toFixed(1) : 0;
             const greenCountPercent = totalCount > 0 ? (data.greenCount / totalCount * 100).toFixed(1) : 0;
 
+            const scopeFailedNote = data.scopeFailed > 0
+                ? ` <span style="color:#b45309; font-size:0.9em">(${data.scopeFailed} 条${TOKEN_ERROR_TEXT})</span>`
+                : '';
+            const approxMark = data.scopeApproximate ? '≈' : '';
             const displayTotalTokens = data.statsReady
-                ? (showAll ? (data.allEnabledTokens + data.allDisabledTokens) : data.allEnabledTokens)
-                : TOKEN_PENDING_TEXT;
+                ? `${approxMark}${showAll ? (data.allEnabledTokens + data.allDisabledTokens) : data.allEnabledTokens}${scopeFailedNote}`
+                : `${TOKEN_PENDING_TEXT} (${data.targetEntries.length - data.scopePending}/${data.targetEntries.length})`;
 
             const progressHtml = `
                 <div class="wb-stats-row">
@@ -2226,10 +2278,10 @@ export const UI = {
             });
 
             const displayRankTotal = !data.statsReady
-                ? TOKEN_PENDING_TEXT
-                : (showAll
+                ? `${TOKEN_PENDING_TEXT} (${data.targetEntries.length - data.scopePending}/${data.targetEntries.length})`
+                : `${approxMark}${showAll
                     ? `${data.allEnabledTokens} + <span style="font-style:italic;">${data.allDisabledTokens}</span>`
-                    : `${data.allEnabledTokens}`);
+                    : `${data.allEnabledTokens}`}${scopeFailedNote}`;
 
             const rankHtml = `
                 <div class="wb-stats-row" style="flex:1; min-height:0;">
@@ -2282,7 +2334,14 @@ export const UI = {
             if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
             if (unsubscribe) { unsubscribe(); unsubscribe = null; }
             rowRefs.clear();
+            if (this._analysisTeardown === teardown) this._analysisTeardown = null;
             overlay.remove();
+        };
+        // Esc 和关面板都走这条清理，订阅不会攒到下一代
+        this._analysisTeardown = teardown;
+        this._closeAnalysisModal = () => {
+            const fn = this._analysisTeardown;
+            if (fn) fn();
         };
 
         const scheduleUpdate = () => {

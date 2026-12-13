@@ -253,18 +253,27 @@ function resolveCounter() {
 }
 
 /** 真实在途槽位：只有底层 settle 才归还，超时不归还。 */
-function releaseSlot() {
+function releaseSlot(owner) {
     inFlight = Math.max(0, inFlight - 1);
     // 归还后照常复核：超时停掉的队列在这里安全恢复，不留永久待计算
     if (current) pump(current);
+    slotStateChanged(owner);
 }
 
-function requestWithTimeout(counter, text) {
+/**
+ * 全局槽位状态变了（超时、晚 settle、跨代次归还）也要让当前代的订阅者重算：
+ * 否则别的代次占满预算时，这一代的页头会一直停在「待计算」。
+ */
+function slotStateChanged(owner) {
+    if (current && current !== owner) notify(current);
+}
+
+function requestWithTimeout(counter, text, owner) {
     let native;
     try {
         native = Promise.resolve(counter(text));
     } catch (e) {
-        releaseSlot();
+        releaseSlot(owner);
         return Promise.reject(e);
     }
     return new Promise((resolve, reject) => {
@@ -277,12 +286,13 @@ function requestWithTimeout(counter, text) {
             // 原生调用可能永远不返回，也无法中止：槽位继续占着，等它真正落定再归还，
             // 这样跨代次也不会叠出更多真实在途。
             zombies += 1;
+            slotStateChanged(owner);
             reject(new Error('tokenizer timeout'));
         }, requestTimeoutMs);
         native.then(
             value => {
                 if (timedOut) zombies = Math.max(0, zombies - 1);
-                releaseSlot();
+                releaseSlot(owner);
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
@@ -290,7 +300,7 @@ function requestWithTimeout(counter, text) {
             },
             error => {
                 if (timedOut) zombies = Math.max(0, zombies - 1);
-                releaseSlot();
+                releaseSlot(owner);
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
@@ -302,7 +312,7 @@ function requestWithTimeout(counter, text) {
 
 async function runItem(load, item, counter) {
     try {
-        const value = await requestWithTimeout(counter, item.text);
+        const value = await requestWithTimeout(counter, item.text, load);
         // 只按代次丢弃；同一代即使已经停下，已经成功的项也要有终态
         if (load !== current) return;
         if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
@@ -376,21 +386,22 @@ export function hasFailed(text) {
 
 /**
  * 真实在途与不可用状态。
- * 正常排队（槽位满、后面在等）不算不可用。只有两种明确状态才算：
- * 预算被已经超时又没落定的原生调用占满（含上一代留下的悬挂槽），
- * 或者原生分词接口根本不在。
+ * 正常排队（槽位满、后面在等）不算不可用；单条或部分请求超时也不算。
+ * 只有「预算被已经超时又没落定的原生调用占满」（含上一代留下的悬挂槽），
+ * 或者原生分词接口根本不在，才是明确的统计不可用。
  */
 export function status() {
     const load = current;
     const busy = inFlight >= concurrencyLimit;
-    // 占着预算的调用全都超时过、还没落定：这是「全部悬挂」，不是正常排队
-    const stuckBudget = busy && zombies > 0 && zombies >= inFlight;
-    const stalled = !!load && load.stop === 'timeout' && busy;
+    // 占着预算的调用全都超时过、还没落定：这是「全部悬挂」，不是正常排队，也不是部分变慢
+    const allHung = busy && zombies > 0 && zombies >= inFlight;
     return {
         inFlight,
         zombies,
-        stalled: stalled || stuckBudget,
-        unavailable: !!load && (load.stop === 'no-tokenizer' || stalled || stuckBudget),
+        // 有槽位卡住但预算没全废：部分阻塞，角标仍按待计算，不升级成不可用
+        partial: zombies > 0 && !allHung,
+        stalled: allHung,
+        unavailable: !!load && (load.stop === 'no-tokenizer' || allHung),
     };
 }
 
@@ -398,8 +409,11 @@ export function isUnavailable() {
     return status().unavailable;
 }
 
-function isApproximate(text) {
-    if (!current) return false;
+/**
+ * 这个计数是不是估算值（非 OpenAI 兼容后端）。
+ */
+export function isApproximate(text) {
+    if (!current || typeof text !== 'string' || text.length === 0) return false;
     return current.results.get(cacheKey(current.signature, text))?.approximate === true;
 }
 
@@ -512,6 +526,7 @@ export const TokenStats = {
     signatureChanged,
     peek,
     hasFailed,
+    isApproximate,
     entryLabel,
     summarize,
     formatSummary,

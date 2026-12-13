@@ -560,6 +560,65 @@ test('三槽全部悬挂报不可用，晚 settle 后队列安全恢复（DOGG �
     assert.equal(ns.summarize([{ content: 'edit-0' }]).complete, true);
 });
 
+test('错开三次请求只有 1/3 超时，不算统计不可用', async () => {
+    const { ns } = await loadModule({
+        timeoutMs: 40,
+        concurrency: 3,
+        counter: text => {
+            if (text === 'slow') return new Promise(() => {});
+            return new Promise(resolve => setTimeout(() => resolve(3), 10));
+        },
+    });
+    ns.beginLoad({ book: 'A' });
+    const entries = [
+        { uid: 0, content: 'slow', constant: false, disable: false },
+        { uid: 1, content: 'fast-1', constant: false, disable: false },
+        { uid: 2, content: 'fast-2', constant: false, disable: false },
+    ];
+    ns.ensure(entries);
+    await tick(80);
+    assert.equal(ns.peek('fast-1'), 3);
+    assert.equal(ns.peek('fast-2'), 3);
+    assert.equal(ns.entryLabel('slow'), '统计失败');
+    assert.equal(ns.status().zombies, 1);
+    assert.equal(ns.status().unavailable, false, '单条超时不能把整页判成不可用');
+});
+
+test('旧代占满三槽后全部超时：当前代会被通知，页头不停在待计算', async () => {
+    const resolvers = [];
+    const { ns } = await loadModule({
+        timeoutMs: 40,
+        concurrency: 3,
+        counter: text => {
+            if (text.startsWith('new-')) return Promise.resolve(4);
+            return new Promise(resolve => resolvers.push({ text, resolve }));
+        },
+    });
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(makeEntries('old', 3));
+    await tick(5);
+
+    // 切到 B：新代没有槽位，只能等
+    ns.beginLoad({ book: 'B' }, { force: true });
+    const entries = [
+        { uid: 0, content: 'new-0', constant: false, disable: false },
+        { uid: 1, content: 'new-1', constant: false, disable: false },
+    ];
+    let notified = 0;
+    ns.subscribe(() => { notified += 1; });
+    ns.ensure(entries);
+    await tick(60);
+
+    assert.equal(ns.status().unavailable, true, '预算被全部悬挂的旧代占满');
+    assert.ok(notified > 0, '当前代要收到全局槽位变化的通知');
+
+    // 旧代真正落定后，当前代自动继续
+    resolvers.forEach(item => item.resolve(1));
+    await tick(40);
+    assert.equal(ns.peek('new-0'), 4);
+    assert.equal(ns.status().unavailable, false);
+});
+
 test('渲染路径不再调用同步 getTokenCount，且废代次与写入权入口齐全', async () => {
     const ui = await readFile(new URL('../ui.js', import.meta.url), 'utf8');
     const actions = await readFile(new URL('../actions.js', import.meta.url), 'utf8');

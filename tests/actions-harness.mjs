@@ -3,20 +3,21 @@ import { readFile } from 'node:fs/promises';
 import { EntryWrites } from '../worldbook-write-guard.js';
 
 // 直接跑真实的 actions.js（去掉 import/export 后放进沙箱），
-// 只把 ST/API/UI 换成可控桩，验的是实际调用链而不是统计模块。
+// ST/API/UI 换成可控桩；世界书内容放在一份内存「磁盘」里，
+// 读改写按 uid 合并，和 api.js 的语义保持一致。
 const source = await readFile(new URL('../actions.js', import.meta.url), 'utf8');
 const stripped = source.replace(/^import[^\n]*\n/gm, '').replace(/^export /gm, '');
 
 export const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 
 export function entry(uid, content, extra = {}) {
-    return { uid, content, constant: false, disable: false, comment: content, ...extra };
+    return { uid, content, constant: false, disable: false, comment: content, key: [], order: 0, position: 1, ...extra };
 }
 
 /**
- * actions.js 的沙箱 harness：加载、保存、增删都记在数组里，供用例断言。
+ * actions.js 的沙箱 harness：内存宿主 + 可挂起的读取 + 写入记录。
  */
-export function createActionsHarness({ saveDelayMs = 0 } = {}) {
+export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) {
     EntryWrites.reset();
     const panel = { isConnected: true };
     const context = { characterId: 0, groupId: null, chatId: 'chat-1' };
@@ -38,11 +39,21 @@ export function createActionsHarness({ saveDelayMs = 0 } = {}) {
     const saves = [];
     const creates = [];
     const deletes = [];
+    const diffs = [];
     const loads = [];
     const tokenBegins = [];
     const warnings = [];
-    // 统计代次桩：current 非空表示这一代还活着；模拟模型切换时置空
+    const errors = [];
     const tokenState = { current: { id: 1 } };
+    const disk = new Map();          // 书名 -> 条目数组（内存宿主）
+    const bookOps = [];
+    // 读取默认自动读回；需要挂起时序的用例把它设成 false
+    const harness = { autoLoad };
+    let saveShouldFail = false;
+
+    const clone = value => JSON.parse(JSON.stringify(value));
+    const diskEntries = name => (disk.has(name) ? clone(disk.get(name)) : null);
+    const storeEntries = (name, entries) => disk.set(name, clone(entries));
 
     const sandbox = {
         console,
@@ -58,22 +69,92 @@ export function createActionsHarness({ saveDelayMs = 0 } = {}) {
         CONFIG: { id: 'panel', btnId: 'btn' },
         STATE: state,
         THEME_KEY: 'k',
+        withWorldbookWriteLock: operation => Promise.resolve().then(operation),
         API: {
-            loadBook: name => new Promise((resolve, reject) => { loads.push({ name, resolve, reject }); }),
-            saveBookEntries: (name, entries) => {
-                saves.push({ name, entries: JSON.parse(JSON.stringify(entries)), source: entries });
-                return saveDelayMs ? new Promise(r => setTimeout(r, saveDelayMs)) : Promise.resolve();
+            // 读取在发起时快照：删除后返回的仍是旧数据，和真实宿主一致
+            loadBook: name => {
+                const snapshot = diskEntries(name);
+                return new Promise((resolve, reject) => {
+                    const call = { name, resolve: () => resolve(snapshot), reject, snapshot };
+                    loads.push(call);
+                    // 默认自动读回，只有需要挂起时序的用例才关掉
+                    if (harness.autoLoad !== false) setTimeout(() => { try { call.resolve(); } catch { /* noop */ } }, 0);
+                });
+            },
+            saveBookEntries: async (name, entries, options = {}) => {
+                saves.push({ name, entries: clone(entries), source: entries });
+                if (saveShouldFail) throw new Error('disk full');
+                if (!disk.has(name) && options.allowCreate !== true) return false;
+                storeEntries(name, entries);
+                return true;
+            },
+            saveEntryDiff: async (name, before, after) => {
+                diffs.push({ name, before: clone(before || []), after: clone(after || []) });
+                if (saveDelayMs) await tick(saveDelayMs);
+                if (saveShouldFail) throw new Error('disk full');
+                const current = diskEntries(name);
+                if (!current) return { ok: false, changed: 0 };
+                const beforeByUid = new Map((before || []).map(item => [Number(item.uid), item]));
+                const byUid = new Map(current.map(item => [Number(item.uid), item]));
+                let touched = 0;
+                for (const item of after || []) {
+                    const uid = Number(item.uid);
+                    const diskEntry = byUid.get(uid);
+                    if (!diskEntry) continue;
+                    const prev = beforeByUid.get(uid);
+                    const patch = {};
+                    for (const [field, value] of Object.entries(item)) {
+                        if (field === 'uid') continue;
+                        if (!prev || JSON.stringify(prev[field]) !== JSON.stringify(value)) patch[field] = clone(value);
+                    }
+                    if (Object.keys(patch).length === 0) continue;
+                    byUid.set(uid, { ...diskEntry, ...patch });
+                    touched += 1;
+                }
+                if (!touched) return { ok: true, changed: 0 };
+                storeEntries(name, [...byUid.values()]);
+                return { ok: true, changed: touched };
             },
             createEntry: async (name, newEntries) => {
-                creates.push({ name, entries: JSON.parse(JSON.stringify(newEntries)) });
+                creates.push({ name, entries: clone(newEntries) });
+                const current = diskEntries(name);
+                if (!current) return false;
+                storeEntries(name, [...clone(newEntries), ...current]);
+                return true;
             },
-            deleteEntries: async (name, uids) => { deletes.push({ name, uids }); },
-            getAllBookNames: async () => ['A', 'B'],
+            deleteEntries: async (name, uids) => {
+                deletes.push({ name, uids: [...uids] });
+                const current = diskEntries(name);
+                if (!current) return false;
+                storeEntries(name, current.filter(item => !uids.includes(Number(item.uid))));
+                return true;
+            },
+            getAllBookNames: async () => [...disk.keys()],
             getCharBindings: async () => ({ primary: null, additional: [] }),
             getGlobalBindings: async () => [],
             getChatBinding: async () => null,
             getMetadata: () => ({}),
             saveMetadata: async () => {},
+            deleteWorldbook: async name => {
+                bookOps.push({ op: 'delete', name });
+                if (!disk.has(name)) return false;
+                disk.delete(name);
+                state.allBookNames = state.allBookNames.filter(item => item !== name);
+                return true;
+            },
+            renameWorldbook: async (oldName, newName) => {
+                bookOps.push({ op: 'rename', name: oldName, newName });
+                if (!disk.has(oldName)) return false;
+                disk.set(newName, disk.get(oldName));
+                disk.delete(oldName);
+                state.allBookNames = state.allBookNames.map(item => (item === oldName ? newName : item));
+                return true;
+            },
+            createWorldbook: async name => {
+                bookOps.push({ op: 'create', name });
+                disk.set(name, []);
+                return true;
+            },
         },
         setCharBindings: async () => {},
         charSetAuxWorlds: () => {},
@@ -120,7 +201,7 @@ export function createActionsHarness({ saveDelayMs = 0 } = {}) {
             querySelectorAll: () => [],
         },
         toastr: {
-            error() {},
+            error(message) { errors.push(message); },
             success() {},
             info() {},
             warning(message) { warnings.push(message); },
@@ -129,7 +210,7 @@ export function createActionsHarness({ saveDelayMs = 0 } = {}) {
     vm.createContext(sandbox);
     // const 不会挂到全局对象上，显式暴露给测试
     vm.runInContext(`${stripped}\n;globalThis.__Actions = Actions;`, sandbox);
-    return {
+    return Object.assign(harness, {
         Actions: sandbox.__Actions,
         ui: sandbox.UI,
         state,
@@ -138,23 +219,33 @@ export function createActionsHarness({ saveDelayMs = 0 } = {}) {
         saves,
         creates,
         deletes,
+        diffs,
         loads,
         tokenBegins,
         tokenState,
         warnings,
-        guard: EntryWrites,
-    };
+        errors,
+        disk,
+        bookOps,
+        seed(name, entries) {
+            storeEntries(name, entries);
+            if (!state.allBookNames.includes(name)) state.allBookNames.push(name);
+            return entries;
+        },
+        diskEntries,
+        failSaves(value = true) { saveShouldFail = value; },
+    });
 }
 
 /**
- * 把一次加载跑到读回完成：resolve 后等微任务，返回状态。
+ * 走一次完整加载：发起、resolve 内存里的数据、等状态落定。
  */
-export async function loadNow(harness, name, entries) {
+export async function loadNow(harness, name) {
     const pending = harness.Actions.loadBook(name);
     await tick();
     const call = harness.loads[harness.loads.length - 1];
     if (!call || call.name !== name) throw new Error(`没有登记 ${name} 的加载`);
-    call.resolve(entries);
+    call.resolve();
     await pending;
     return call;
 }

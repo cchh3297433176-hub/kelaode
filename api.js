@@ -281,45 +281,115 @@ export const API = {
         return context.chatMetadata?.world_info || null;
     },
 
+    /**
+     * 读入时统一类型与默认值：旧数据里 uid 可能是字符串，缺字段的条目也要有稳定口径。
+     */
+    normalizeEntry(raw, fallbackUid) {
+        const entry = { ...(raw || {}) };
+        const uid = Number(entry.uid);
+        entry.uid = Number.isFinite(uid) ? uid : Number(fallbackUid);
+        if (!Number.isFinite(entry.uid)) entry.uid = 0;
+        entry.content = typeof entry.content === 'string' ? entry.content : '';
+        entry.comment = typeof entry.comment === 'string' ? entry.comment : '';
+        entry.key = Array.isArray(entry.key) ? entry.key.map(k => String(k)) : [];
+        entry.disable = entry.disable === true;
+        entry.constant = entry.constant === true;
+        const order = Number(entry.order);
+        entry.order = Number.isFinite(order) ? order : 0;
+        const position = Number(entry.position);
+        entry.position = Number.isFinite(position) ? position : 1;
+        const depth = Number(entry.depth);
+        entry.depth = Number.isFinite(depth) ? depth : 4;
+        return entry;
+    },
+
     async loadBook(name) {
         const data = await getContext().loadWorldInfo(name);
         if (!data) throw new Error(`Worldbook ${name} not found`);
 
         const safeEntries = data.entries ? structuredClone(data.entries) : {};
-        const entries = Object.values(safeEntries);
+        const entries = Object.entries(safeEntries).map(([key, raw]) => this.normalizeEntry(raw, key));
         return entries.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     },
 
-    async saveBookEntries(name, entriesArray) {
+    /**
+     * 整表保存。默认不允许把已经删掉的书重新建出来：
+     * 迟到的旧列表不能凭一次保存凭空复活一本书。
+     */
+    async saveBookEntries(name, entriesArray, { allowCreate = false } = {}) {
         if (!name || !Array.isArray(entriesArray)) {
             logger.warn("Save aborted: Invalid name or entries.");
-            return;
+            return false;
         }
 
-        const oldData = await getContext().loadWorldInfo(name) || { entries: {} };
+        const oldData = await getContext().loadWorldInfo(name);
+        if (!oldData && !allowCreate) {
+            logger.warn(`Save aborted: "${name}" 已不存在，不重建`);
+            return false;
+        }
+        const base = oldData || { entries: {} };
         const newEntriesObj = {};
 
         entriesArray.forEach(entry => {
             const uid = entry.uid;
-            const oldEntry = (oldData.entries && oldData.entries[uid]) ? oldData.entries[uid] : {};
+            const oldEntry = (base.entries && base.entries[uid]) ? base.entries[uid] : {};
             const safeEntry = structuredClone(entry);
             newEntriesObj[uid] = { ...oldEntry, ...safeEntry };
         });
 
-        const newData = { ...oldData, entries: newEntriesObj };
+        const newData = { ...base, entries: newEntriesObj };
         await getContext().saveWorldInfo(name, newData, false);
+        return true;
+    },
+
+    /**
+     * 只把「改动过的字段」合并回磁盘上的当前内容：
+     * 不新增、不删除条目，旧列表不会覆盖这期间的增删和外部更新。
+     * 返回 { ok, changed }：目标书没了 ok=false；没有字段变化 changed=0。
+     */
+    async saveEntryDiff(name, before, after) {
+        if (!name || !Array.isArray(after)) return { ok: false, changed: 0 };
+        const data = await getContext().loadWorldInfo(name);
+        if (!data) {
+            logger.warn(`Save aborted: "${name}" 已不存在`);
+            return { ok: false, changed: 0 };
+        }
+        const beforeByUid = new Map((before || []).map(item => [Number(item.uid), item]));
+        const diskEntries = data.entries || {};
+        let touched = 0;
+
+        for (const entry of after) {
+            const uid = Number(entry.uid);
+            const disk = diskEntries[uid];
+            // 已经被删掉的条目不再写回；磁盘上新增的条目这里不碰
+            if (!disk) continue;
+            const prev = beforeByUid.get(uid);
+            const patch = {};
+            for (const [field, value] of Object.entries(entry)) {
+                if (field === 'uid') continue;
+                if (!prev || JSON.stringify(prev[field]) !== JSON.stringify(value)) patch[field] = value;
+            }
+            const fields = Object.keys(patch);
+            if (fields.length === 0) continue;
+            diskEntries[uid] = { ...disk, ...structuredClone(patch) };
+            touched += 1;
+        }
+
+        if (!touched) return { ok: true, changed: 0 };
+        await getContext().saveWorldInfo(name, { ...data, entries: diskEntries }, false);
+        return { ok: true, changed: touched };
     },
 
     async createEntry(name, newEntriesArray) {
         const currentEntries = await this.loadBook(name);
         const combined = [...newEntriesArray, ...currentEntries];
-        await this.saveBookEntries(name, combined);
+        return this.saveBookEntries(name, combined);
     },
 
     async deleteEntries(name, uidsToDelete) {
         let currentEntries = await this.loadBook(name);
         currentEntries = currentEntries.filter(e => !uidsToDelete.includes(e.uid));
-        await this.saveBookEntries(name, currentEntries);
+        return this.saveBookEntries(name, currentEntries);
     },
 
     async getAllBoundBookNames(forceRefresh = false) {
