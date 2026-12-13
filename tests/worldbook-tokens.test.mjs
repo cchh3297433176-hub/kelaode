@@ -513,7 +513,54 @@ test('解绑只作用于订阅时的那一代', async () => {
     assert.ok(hits > afterB, 'B 代次的订阅不能被 A 的解绑误删');
 });
 
-test('渲染路径不再调用同步 getTokenCount，且废代次入口齐全', async () => {
+test('正常排队不算不可用：槽位满但没超时，角标仍是待计算', async () => {
+    const { ns } = await loadModule({
+        timeoutMs: 5000,
+        concurrency: 2,
+        counter: () => new Promise(() => {}),
+    });
+    ns.beginLoad({ book: 'A' });
+    const entries = makeEntries('q', 5);
+    ns.ensure(entries);
+    await tick(20);
+    assert.equal(ns.status().inFlight, 2, '两个槽位都在忙着');
+    assert.equal(ns.status().unavailable, false, '正常排队不能报统计不可用');
+    assert.equal(ns.entryLabel('q-4'), '待计算');
+    assert.equal(ns.summarize(entries).pending, 5);
+});
+
+test('三槽全部悬挂报不可用，晚 settle 后队列安全恢复（DOGG 反例）', async () => {
+    const resolvers = [];
+    const { ns } = await loadModule({
+        timeoutMs: 40,
+        concurrency: 3,
+        counter: text => {
+            if (text.startsWith('edit')) return Promise.resolve(7);
+            return new Promise(resolve => resolvers.push(resolve));
+        },
+    });
+    ns.beginLoad({ book: 'A' });
+    ns.ensure(makeEntries('hang', 3));
+    await tick(90);
+    assert.equal(ns.status().inFlight, 3, '超时不归还真实槽位');
+    assert.equal(ns.status().unavailable, true);
+    assert.equal(ns.entryLabel('hang-0'), '统计失败', '已经超时的条目要有终态');
+
+    // 三槽挂起时编辑一条：先排队，明确显示不可用，不能永远转圈
+    ns.ensure([{ uid: 9, content: 'edit-0', constant: false, disable: false }]);
+    await tick(10);
+    assert.equal(ns.entryLabel('edit-0'), '不可用', '槽位全悬挂时是明确的不可用态');
+
+    // 晚 settle 到在途 0：停掉的队列要自己恢复，新编辑不能永久待计算
+    resolvers.forEach(resolve => resolve(1));
+    await tick(40);
+    assert.equal(ns.status().inFlight, 0);
+    assert.equal(ns.status().unavailable, false, '槽位归还后不能再报不可用');
+    assert.equal(ns.peek('edit-0'), 7, '恢复后要真的算出结果');
+    assert.equal(ns.summarize([{ content: 'edit-0' }]).complete, true);
+});
+
+test('渲染路径不再调用同步 getTokenCount，且废代次与写入权入口齐全', async () => {
     const ui = await readFile(new URL('../ui.js', import.meta.url), 'utf8');
     const actions = await readFile(new URL('../actions.js', import.meta.url), 'utf8');
     assert.ok(!ui.includes('Actions.getTokenCount('), 'ui.js 仍在渲染路径用同步计数');
@@ -523,9 +570,11 @@ test('渲染路径不再调用同步 getTokenCount，且废代次入口齐全', 
     assert.match(ui, /TokenStats\.subscribe\(/, '弹窗需要自己订阅');
     assert.match(ui, /wb-rank-pill" data-uid=/, '排行行需要 uid 才能增量更新');
     assert.match(actions, /TokenStats\.beginLoad\(this\.tokenIdentity\(intent\), \{ force: true \}\)/);
-    assert.match(actions, /TokenStats\.beginLoad\(this\.tokenIdentity\(\)\)/);
+    assert.match(actions, /if \(!TokenStats\.activeLoad\(\)\) \{/, '读回后要补齐统计代次');
     assert.match(actions, /beginLoadIntent\(name\)/);
-    assert.match(actions, /if \(!this\.intentIsCurrent\(intent\)\) return;/);
-    assert.match(actions, /if \(!this\.canEditEntries\(\)\) return;/);
+    assert.match(actions, /EntryWrites\.beginLoad\(name\)/, '加载开始即收回写权');
+    assert.match(actions, /EntryWrites\.finishLoad\(name, STATE\.entries\)/, '读回后登记写权');
+    assert.match(actions, /dropLoadIntent\(/, '过期意图要收回写权');
+    assert.match(actions, /verifiedEntryTarget\(/, '条目写入统一走所有权校验');
     assert.match(actions, /STATE\.entriesBookName = name;/);
 });

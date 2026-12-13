@@ -121,7 +121,6 @@ export function beginLoad(identity = {}, { force = false } = {}) {
         cache.clear();
         lastSignature = signature;
         tokenizerBroken = false;
-        zombies = 0;
     }
     const identityKey = identityId(identity);
     if (!force && current && current.identityKey === identityKey && current.signature === signature) {
@@ -130,7 +129,7 @@ export function beginLoad(identity = {}, { force = false } = {}) {
     if (current) {
         const previous = current;
         previous.queue.length = 0;
-        previous.stopped = true;
+        previous.stop = 'cancelled';
         current = null;
         notify(previous, { cancelled: true });
     }
@@ -145,7 +144,8 @@ export function beginLoad(identity = {}, { force = false } = {}) {
         queue: [],
         queued: new Set(),
         subscribers: new Set(),
-        stopped: false,
+        // null | 'timeout' | 'no-tokenizer'：停派发的原因，正常排队不算停
+        stop: null,
         done: 0,
         total: 0,
     };
@@ -156,7 +156,7 @@ export function cancelLoad() {
     if (current) {
         const previous = current;
         previous.queue.length = 0;
-        previous.stopped = true;
+        previous.stop = 'cancelled';
         current = null;
         notify(previous, { cancelled: true });
     }
@@ -204,18 +204,20 @@ export function ensure(entries, options = {}) {
     if (items.length > 0) {
         load.queue.push(...items);
         load.total += items.length;
-        // 上一次因超时停过队列，但预算已经空出来时，新条目仍然要能走下去
-        if (load.stopped && inFlight < concurrencyLimit) load.stopped = false;
+        // 之前因超时停过，但真实在途已经降下来：新条目照常走下去（pump 里复核预算）
         pump(load);
     }
     return load;
 }
 
-function stopUnavailable(load, reason) {
+/**
+ * 异步分词器突然没了：这一代明确报不可用，不留转圈的行。
+ */
+function stopForMissingCounter(load) {
     if (load !== current) return;
-    load.stopped = true;
+    load.stop = 'no-tokenizer';
     for (const pending of load.queue) {
-        load.failed.set(pending.key, reason);
+        load.failed.set(pending.key, 'async tokenizer unavailable');
         load.done += 1;
     }
     load.queue.length = 0;
@@ -223,12 +225,19 @@ function stopUnavailable(load, reason) {
 }
 
 function pump(load) {
-    if (load !== current || load.stopped) return;
+    if (load !== current) return;
+    // 超时停派发：真实槽位没还回来之前不发新请求，队列和角标保持明确状态
+    if (load.stop === 'timeout') {
+        if (inFlight >= concurrencyLimit) return;
+        // 晚 settle 让预算空出来了：安全恢复，队列继续走
+        load.stop = null;
+    }
     const counter = resolveCounter();
     if (!counter) {
-        stopUnavailable(load, 'async tokenizer unavailable');
+        stopForMissingCounter(load);
         return;
     }
+    if (load.stop === 'no-tokenizer') load.stop = null;
     while (inFlight < concurrencyLimit && load.queue.length > 0) {
         const item = load.queue.shift();
         inFlight += 1;
@@ -246,7 +255,8 @@ function resolveCounter() {
 /** 真实在途槽位：只有底层 settle 才归还，超时不归还。 */
 function releaseSlot() {
     inFlight = Math.max(0, inFlight - 1);
-    if (current && !current.stopped) pump(current);
+    // 归还后照常复核：超时停掉的队列在这里安全恢复，不留永久待计算
+    if (current) pump(current);
 }
 
 function requestWithTimeout(counter, text) {
@@ -308,8 +318,9 @@ async function runItem(load, item, counter) {
         load.failed.set(item.key, String(error?.message || error));
         load.done += 1;
         if (/timeout/i.test(String(error?.message || ''))) {
-            // 有限失败：这一代不再继续派发，剩下的标失败；真实在途仍占预算
-            load.stopped = true;
+            // 有限失败：这一代不再继续派发，已经在队列里的标失败；真实在途仍占预算，
+            // 等它们真正落定、预算空出来后由 releaseSlot 恢复（新编辑不会永远待计算）
+            load.stop = 'timeout';
             for (const pending of load.queue) {
                 load.failed.set(pending.key, 'tokenizer timeout');
                 load.done += 1;
@@ -329,11 +340,10 @@ export function refreshSignature() {
     cache.clear();
     lastSignature = live;
     tokenizerBroken = false;
-    zombies = 0;
     if (current) {
         const previous = current;
         previous.queue.length = 0;
-        previous.stopped = true;
+        previous.stop = 'cancelled';
         current = null;
         notify(previous, { cancelled: true });
     }
@@ -365,15 +375,22 @@ export function hasFailed(text) {
 }
 
 /**
- * 真实在途与不可用状态。槽位全被无法中止的调用占住时，统计只能明确报不可用。
+ * 真实在途与不可用状态。
+ * 正常排队（槽位满、后面在等）不算不可用。只有两种明确状态才算：
+ * 预算被已经超时又没落定的原生调用占满（含上一代留下的悬挂槽），
+ * 或者原生分词接口根本不在。
  */
 export function status() {
     const load = current;
     const busy = inFlight >= concurrencyLimit;
+    // 占着预算的调用全都超时过、还没落定：这是「全部悬挂」，不是正常排队
+    const stuckBudget = busy && zombies > 0 && zombies >= inFlight;
+    const stalled = !!load && load.stop === 'timeout' && busy;
     return {
         inFlight,
         zombies,
-        unavailable: !!load && busy && (load.stopped || load.queue.length > 0),
+        stalled: stalled || stuckBudget,
+        unavailable: !!load && (load.stop === 'no-tokenizer' || stalled || stuckBudget),
     };
 }
 

@@ -1,111 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import vm from 'node:vm';
-import { readFile } from 'node:fs/promises';
+import { createActionsHarness, entry, tick } from './actions-harness.mjs';
 
-// 直接跑真实的 actions.js（去掉 import/export 后放进沙箱），
-// 只把 ST/API/UI 换成可控桩，验的是实际调用链而不是统计模块。
-const source = await readFile(new URL('../actions.js', import.meta.url), 'utf8');
-const stripped = source.replace(/^import[^\n]*\n/gm, '').replace(/^export /gm, '');
-const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
-
-function createHarness({ saveDelayMs = 0 } = {}) {
-    const panel = { isConnected: true };
-    const context = { characterId: 0, groupId: null, chatId: 'chat-1' };
-    const state = {
-        currentBookName: null,
-        entries: [],
-        entriesBookName: null,
-        entriesIntentId: null,
-        loadIntent: null,
-        loadIntentId: 0,
-        debouncer: null,
-        editLock: false,
-        pendingReload: false,
-        allBookNames: ['A', 'B'],
-        metadata: {},
-        currentView: 'editor',
-        isManageDirty: false,
-    };
-    const saves = [];
-    const loads = [];
-    const tokenBegins = [];
-
-    const sandbox = {
-        console,
-        setTimeout,
-        clearTimeout,
-        getContext: () => context,
-        event_types: {},
-        eventSource: { on() {} },
-        getCharaFilename: () => 'avatar.png',
-        CONFIG: { id: 'panel', btnId: 'btn' },
-        STATE: state,
-        THEME_KEY: 'k',
-        API: {
-            loadBook: name => new Promise(resolve => { loads.push({ name, resolve }); }),
-            saveBookEntries: (name, entries) => {
-                saves.push({ name, entries: JSON.parse(JSON.stringify(entries)) });
-                return saveDelayMs ? new Promise(r => setTimeout(r, saveDelayMs)) : Promise.resolve();
-            },
-            getAllBookNames: async () => ['A', 'B'],
-            getCharBindings: async () => ({ primary: null, additional: [] }),
-            getGlobalBindings: async () => [],
-            getChatBinding: async () => null,
-            getMetadata: () => ({}),
-            saveMetadata: async () => {},
-        },
-        setCharBindings: async () => {},
-        charSetAuxWorlds: () => {},
-        UI: {
-            updateHeaderInfo() {},
-            renderList() {},
-            renderRegexEditor: async () => {},
-            renderBookSelector() {},
-            renderManageView() {},
-            updateManageGlider() {},
-            handleTokenSettingsChanged() {},
-            renderGlobalStats() {},
-            renderTokenSummary() {},
-            updateCardStatus() {},
-        },
-        logger: { info() {}, warn() {}, error() {} },
-        TokenStats: {
-            beginLoad: (identity, options) => { tokenBegins.push({ identity, options }); return {}; },
-            cancelLoad() {},
-            ensure() {},
-            entryLabel: () => '待计算',
-            subscribe: () => () => {},
-        },
-        BUNDLE_KEY: 'bundle',
-        importWorldbook: async () => {},
-        readBundle: async () => ({}),
-        writeBundle: async () => {},
-        confirmBookUpdate: () => {},
-        pickUpdateBook: () => {},
-        requestRegexSync: () => {},
-        saveBookChecked: async () => {},
-        updateBook: async () => {},
-        applyKelaodeTheme() {},
-        resolveKelaodeTheme: () => ({}),
-        document: {
-            getElementById: id => (id === 'panel' ? panel : null),
-            querySelector: () => null,
-        },
-        toastr: { error() {}, success() {}, warning() {} },
-    };
-    vm.createContext(sandbox);
-    // const 不会挂到全局对象上，显式暴露给测试
-    vm.runInContext(`${stripped}\n;globalThis.__Actions = Actions;`, sandbox);
-    return { Actions: sandbox.__Actions, ui: sandbox.UI, state, context, panel, saves, loads, tokenBegins };
-}
-
-function entry(uid, content) {
-    return { uid, content, constant: false, disable: false, comment: content };
-}
+// 加载意图：ABA、慢 flush、关面板、换角色、异步渲染期间被覆盖。
 
 test('ABA：晚到的旧 A 不会覆盖新 A', async () => {
-    const h = createHarness();
+    const h = createActionsHarness();
     const first = h.Actions.loadBook('A');
     await tick();
     const second = h.Actions.loadBook('B');
@@ -129,7 +29,7 @@ test('ABA：晚到的旧 A 不会覆盖新 A', async () => {
 });
 
 test('前一次 flush 慢时，后一次加载先显示且不被旧回包抢走', async () => {
-    const h = createHarness({ saveDelayMs: 60 });
+    const h = createActionsHarness({ saveDelayMs: 60 });
     h.state.debouncer = 991;
     h.state.currentBookName = 'A';
     h.state.entriesBookName = 'A';
@@ -156,7 +56,7 @@ test('前一次 flush 慢时，后一次加载先显示且不被旧回包抢走'
 });
 
 test('加载中关掉面板，迟到的回包不写状态', async () => {
-    const h = createHarness();
+    const h = createActionsHarness();
     const pending = h.Actions.loadBook('A');
     await tick();
     h.panel.isConnected = false;
@@ -167,7 +67,7 @@ test('加载中关掉面板，迟到的回包不写状态', async () => {
 });
 
 test('加载中换了角色，迟到的回包不写状态', async () => {
-    const h = createHarness();
+    const h = createActionsHarness();
     const pending = h.Actions.loadBook('A');
     await tick();
     h.context.characterId = 7;
@@ -177,26 +77,34 @@ test('加载中换了角色，迟到的回包不写状态', async () => {
 });
 
 test('过期列表不能被编辑或保存', async () => {
-    const h = createHarness();
-    h.state.loadIntentId = 5;
-    h.state.loadIntent = { id: 5, charId: 0, groupId: null, chatId: 'chat-1', panel: h.panel };
-    h.state.entries = [entry(0, 'stale')];
-    h.state.entriesBookName = 'A';
-    h.state.entriesIntentId = 4; // 属于更早的意图
+    const h = createActionsHarness();
+    // 先正常读回 A，这份列表可以编辑
+    const first = h.Actions.loadBook('A');
+    await tick();
+    h.loads[0].resolve([entry(0, 'stale')]);
+    await first;
+    assert.equal(h.state.entriesBookName, 'A');
 
-    h.Actions.updateEntry(0, e => { e.content = 'edited'; });
-    assert.equal(h.state.entries[0].content, 'stale', '过期列表的编辑必须被拒绝');
-    assert.equal(h.state.debouncer, null, '拒绝时不能排保存');
-
-    // 属于当前意图时正常写入
-    h.state.entriesIntentId = 5;
-    h.Actions.updateEntry(0, e => { e.content = 'edited'; });
+    assert.equal(h.Actions.updateEntry(0, e => { e.content = 'edited'; }), true, '当前列表可以编辑');
     assert.equal(h.state.entries[0].content, 'edited');
     assert.ok(h.state.debouncer, '合法编辑应排入保存');
+    await h.Actions.flushPendingSave();
+
+    // 换书加载挂住：这份 A 的列表已经过期，不能再编辑，也不能再排保存
+    const pendingB = h.Actions.loadBook('B');
+    await tick();
+    assert.equal(h.state.entriesBookName, null);
+    assert.equal(h.Actions.updateEntry(0, e => { e.content = 'stale-again'; }), false);
+    assert.equal(h.state.entries[0].content, 'edited', '过期列表的编辑必须被拒绝');
+    assert.equal(h.state.debouncer, null, '拒绝时不能排保存');
+
+    h.loads[1].resolve([entry(0, 'B1')]);
+    await pendingB;
+    assert.equal(h.state.entries[0].content, 'B1');
 });
 
 test('回包后异步渲染期间被新意图覆盖也不写选择器', async () => {
-    const h = createHarness();
+    const h = createActionsHarness();
     let releaseRender = null;
     let renderCalls = 0;
     // 第一次渲染挂住，之后正常返回

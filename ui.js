@@ -11,6 +11,7 @@ import { openWorldbookQuickSettings, worldbookQuickSummary } from './worldbook-q
 import { openWorldbookSnapshots } from './worldbook-snapshots.js';
 import { wbIcon, resolveKelaodeTheme } from './worldbook-theme.js';
 import { TokenStats, TOKEN_PENDING_TEXT, TOKEN_ERROR_TEXT } from './worldbook-tokens.js';
+import { EntryWrites } from './worldbook-write-guard.js';
 
 export const UI = {
     // 防抖辅助函数
@@ -238,6 +239,7 @@ export const UI = {
                 document.removeEventListener('keydown', escHandler);
                 // 关闭面板即作废本轮统计，不再为看不见的列表发请求
                 TokenStats.cancelLoad();
+                EntryWrites.invalidate();
                 this._tokenElMap = null;
                 panel.remove();
                 document.body.classList.remove('kl-legacy-dark', 'kl-legacy-light');
@@ -1094,7 +1096,9 @@ export const UI = {
      */
     handleTokenSettingsChanged() {
         if (!TokenStats.refreshSignature()) return;
-        if (this.tokenEntriesCurrent()) {
+        // 正在加载时列表还是上一本的：不拿旧条目重建代次，
+        // 读回之后由 loadBook 按新签名补一代并重新排队
+        if (this.tokenEntriesCurrent() && !EntryWrites.isLoading()) {
             // 面板还开着、条目属于当前书：直接换一代重新排队，不等到下次 loadBook
             TokenStats.beginLoad(Actions.tokenIdentity(), { force: true });
         }
@@ -1873,6 +1877,9 @@ export const UI = {
     openSortingModal() {
         document.getElementById('btn-group-sort')?.blur();
         if (!STATE.currentBookName) return toastr.warning("请先选择一本世界书");
+        // 打开时取一份写入凭据：排队期间换书，保存会作废，不把旧顺序写进别的书
+        const writeToken = EntryWrites.capture();
+        if (!writeToken) return toastr.warning('世界书正在加载，完成后再排序');
 
         const groups = {};
         const groupKeys = [];
@@ -1962,9 +1969,9 @@ export const UI = {
         overlay.querySelector('#wb-sort-close').onclick = () => overlay.remove();
         overlay.querySelector('#wb-sort-cancel').onclick = () => overlay.remove();
         overlay.querySelector('#wb-sort-save').onclick = async () => {
-            await API.saveBookEntries(STATE.currentBookName, STATE.entries);
-            Actions.sortByPriority();
+            const saved = await Actions.saveEntryOrder(writeToken);
             overlay.remove();
+            if (saved) toastr.success('排序已保存');
         };
     },
 
@@ -2492,6 +2499,9 @@ export const UI = {
     openExcludeRecursionModal() {
         const badEntries = this.getExcludeRecursionWarningList();
         if (badEntries.length === 0) return toastr.info("没有需要修复的条目");
+        // 弹窗开着的时候可能已经在加载别的书：提交时凭这份凭据复核
+        const writeToken = EntryWrites.capture();
+        if (!writeToken) return toastr.warning('世界书正在加载，完成后再批量修改');
 
         const escapeHtml = (str) => (str || '').replace(/[&<>"']/g, m => ({
             '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
@@ -2552,7 +2562,7 @@ export const UI = {
         fixAllBtn.onclick = async () => {
             if (!confirm(`确定要将 ${badEntries.length} 个条目的「不可递归」设为 True 吗？`)) return;
             try {
-                await Actions.batchSetExcludeRecursion(badEntries.map(e => e.uid));
+                await Actions.batchSetExcludeRecursion(badEntries.map(e => e.uid), true, writeToken);
                 toastr.success('已批量更新');
                 overlay.remove();
                 this.renderGlobalStats();
