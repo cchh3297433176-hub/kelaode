@@ -921,7 +921,8 @@ export const Actions = {
                 });
             } else {
                 await this.flushPendingSave();
-                await saveBookChecked(name, content);
+                // 新书导入和条目写入排在同一条队列上，避免并发读改写互相覆盖
+                await withWorldbookWriteLock(() => saveBookChecked(name, content));
                 await getContext().updateWorldInfoList();
                 requestRegexSync();
             }
