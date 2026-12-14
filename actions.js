@@ -4,7 +4,7 @@ import { getContext } from '../../../extensions.js';
 import { event_types, eventSource } from '../../../../script.js';
 import { getCharaFilename } from '../../../utils.js';
 import { CONFIG, STATE, THEME_KEY } from './state.js';
-import { API, entryIdentity, setCharBindings, charSetAuxWorlds } from './api.js';
+import { API, entryFingerprint, setCharBindings, charSetAuxWorlds } from './api.js';
 import { UI } from './ui.js';
 import { logger } from './logger.js';
 import { EntryWrites } from './worldbook-write-guard.js';
@@ -27,11 +27,12 @@ const deletedBooks = new Set();
 /**
  * 按书的待写状态。一条记录 = 一轮还没确认落盘的编辑：
  *   book    目标书
- *   before  这一轮首次编辑前的基线（不可变，只用来算 diff）
+ *   before  已经确认落盘的基线（成功写完后按实际写入的字段推进，失败保持不动）
  *   entries 面板里的当前列表（后续编辑就地改这份数组）
  *   status  dirty 排队 / inflight 在途 / failed 失败待重试
  * 失败时记录不摘除，后续编辑只会更新 entries，不会把 before 换成「已经含未保存值」的新快照；
- * 只有确认落盘（并把写出去的快照与当前列表比对一致）才删除。
+ * 成功时只按这次真正写出去的字段推进 before——否则下一轮会把自己的写入当成外部改动，
+ * 或者把「改回原值」当成没有变化而静默丢掉。
  */
 const pendingWrites = new Map();
 let pendingFlush = null;
@@ -78,6 +79,9 @@ export const Actions = {
                     this.lastSaveError = null;
                     // ok=false：目标书已经不在了，不重试、也不重建
                     if (result?.ok !== false) {
+                        // 先按「实际确认写入的字段」推进基线，再处理冲突：
+                        // 写成功的部分从此算已落盘，后面还没写的编辑按新基线重新算 diff
+                        record.before = this.advanceBaseline(record.before, sent, result);
                         await this.handleMergeConflicts(record.book, result?.conflicts || []);
                         if (record.revision === revision) {
                             pendingWrites.delete(record.book);
@@ -101,6 +105,36 @@ export const Actions = {
             return true;
         })().finally(() => { pendingFlush = null; });
         return pendingFlush;
+    },
+
+    /**
+     * 写入成功后推进基线：没有冲突的条目按发出去的值算「已落盘」；
+     * 有冲突的条目只推进没被拒的字段，被拒的格子保留旧基线，等用户处理。
+     * 这样同一轮里「写完又改」的部分下一轮能准确重放，不会把刚写成的值当成外部改动。
+     */
+    advanceBaseline(before, sent, result) {
+        const conflicts = result?.conflicts || [];
+        if (!conflicts.length) return structuredClone(sent);
+        const baseByUid = new Map((before || []).map(item => [Number(item.uid), item]));
+        const blocked = new Map();
+        for (const item of conflicts) {
+            blocked.set(Number(item.uid), new Set(item.fields || []));
+        }
+        return sent.map(entry => {
+            const uid = Number(entry.uid);
+            const fields = blocked.get(uid);
+            if (!fields) return structuredClone(entry);
+            const prev = baseByUid.get(uid);
+            if (!prev) return structuredClone(entry);
+            // fields 为空 = 整条都没写（磁盘上已删，或身份对不上）
+            if (!fields.size) return structuredClone(prev);
+            const merged = structuredClone(entry);
+            for (const field of fields) {
+                if (Object.hasOwn(prev, field)) merged[field] = structuredClone(prev[field]);
+                else delete merged[field];
+            }
+            return merged;
+        });
     },
 
     schedulePendingRetry() {
@@ -177,10 +211,13 @@ export const Actions = {
 
     /**
      * 一次落盘：目标、版本和「改前的样子」都要对得上。
+     * after 是「准备写下去的列表」——排序弹窗和批量在私有副本上算，不改共享列表，
+     * 所以失败后同一个弹窗再点一次还能重新发请求，不会因为内存已经改过而变成「没有变化」。
      * 返回写入结果（ok / status / changed / changedUids / conflicts），不再只给布尔值：
      * 排序和批量要据此区分全成、部分成功、冲突、失败与没有变化。
      */
-    async commitEntries(target, before, origin) {
+    async commitEntries(target, before, after, origin) {
+        const list = Array.isArray(after) ? after : target.entries;
         if (!EntryWrites.stillOwned(target) || target.entries !== STATE.entries) {
             this.rejectEntryWrite(origin);
             return { ok: false, status: 'rejected', changed: 0, changedUids: [], conflicts: [] };
@@ -191,7 +228,7 @@ export const Actions = {
         }
         try {
             const result = await withWorldbookWriteLock(
-                () => API.saveEntryDiff(target.book, before, target.entries),
+                () => API.saveEntryDiff(target.book, before, list),
             );
             if (result?.ok === false) {
                 return { ok: false, status: 'failed', changed: 0, changedUids: [], conflicts: [], book: target.book };
@@ -738,7 +775,7 @@ export const Actions = {
         // 动手前记下这一条的身份：uid 可能在这期间被别的页面重新分配
         const entry = target.entries.find(e => e.uid === uid);
         if (!entry) return false;
-        const expected = entryIdentity(entry);
+        const expected = entryFingerprint(entry);
         const result = await withWorldbookWriteLock(() => {
             if (!EntryWrites.stillOwned(target)) return { ok: false, reason: 'stale-list' };
             return API.deleteEntries(target.book, [{ uid, identity: expected }]);
@@ -761,7 +798,7 @@ export const Actions = {
         if (!target) return false;
         const original = target.entries.find(e => e.uid === uid);
         if (!original) return false;
-        const expected = entryIdentity(original);
+        const expected = entryFingerprint(original);
 
         const result = await withWorldbookWriteLock(() => {
             if (!EntryWrites.stillOwned(target)) return { ok: false, reason: 'stale-list' };
@@ -801,15 +838,17 @@ export const Actions = {
             return false;
         }
         const before = structuredClone(target.entries);
-        this.sortEntries(target.entries);
-        UI.renderList();
-        const outcome = await this.commitEntries(target, before, 'sort-by-priority');
+        // 在副本上算新顺序：写失败时面板保持原样，用户可以再点一次
+        const after = structuredClone(target.entries);
+        this.sortEntries(after);
+        const outcome = await this.commitEntries(target, before, after, 'sort-by-priority');
         await this.reportWriteOutcome(outcome, { success: '已重新按上下文逻辑重排', none: '排序没有变化' });
         return outcome.status === 'ok' || outcome.status === 'none';
     },
 
     /**
-     * 分组排序弹窗的保存：order 只存在于弹窗的私有副本里，确认时才应用。
+     * 分组排序弹窗的保存：order 只在弹窗的私有副本里，确认时才从已确认基线算出一份新列表。
+     * 不提前改共享列表——失败后共享状态没被污染，同一个弹窗再点一次会真的重新发请求。
      * token 是打开弹窗时取到的凭据，书被换掉就作废。
      */
     async saveEntryOrder(token, orders = null) {
@@ -820,19 +859,16 @@ export const Actions = {
         }
         const before = structuredClone(target.entries);
         let changed = false;
-        if (orders) {
-            for (const entry of target.entries) {
-                const next = typeof orders.get === 'function' ? orders.get(entry.uid) : orders[entry.uid];
-                if (typeof next === 'number' && entry.order !== next) {
-                    entry.order = next;
-                    changed = true;
-                }
+        const after = before.map(entry => {
+            const next = typeof orders?.get === 'function' ? orders.get(entry.uid) : orders?.[entry.uid];
+            if (typeof next === 'number' && entry.order !== next) {
+                changed = true;
+                return { ...entry, order: next };
             }
-        }
-        this.sortEntries(target.entries);
-        UI.renderList();
+            return entry;
+        });
         if (!changed) return { ok: true, status: 'none', changed: 0, changedUids: [], conflicts: [], book: target.book };
-        const outcome = await this.commitEntries(target, before, 'sort-modal-save');
+        const outcome = await this.commitEntries(target, before, after, 'sort-modal-save');
         await this.reportWriteOutcome(outcome, { success: '排序已保存', none: '排序没有变化' });
         return outcome;
     },
@@ -845,14 +881,16 @@ export const Actions = {
         }
         const before = structuredClone(target.entries);
         let modified = false;
-        target.entries.forEach(entry => {
+        // 同样在副本上改：失败时卡片不会先显示成「已启用」，重试也还能算出改动
+        const after = before.map(entry => {
             if (uids.includes(entry.uid) && entry.excludeRecursion !== value) {
-                entry.excludeRecursion = value;
                 modified = true;
+                return { ...entry, excludeRecursion: value };
             }
+            return entry;
         });
         if (!modified) return { ok: true, status: 'none', changed: 0, changedUids: [], conflicts: [], book: target.book };
-        const outcome = await this.commitEntries(target, before, 'batch-exclude-recursion');
+        const outcome = await this.commitEntries(target, before, after, 'batch-exclude-recursion');
         await this.reportWriteOutcome(outcome, { success: '已批量更新', none: '这些条目已经是目标状态' });
         if (outcome.status === 'rejected') throw new Error('这份列表已不是当前世界书的，未写入');
         UI.renderGlobalStats();
@@ -970,14 +1008,16 @@ export const Actions = {
         const entries = target.entries;
         if (fromIndex < 0 || fromIndex >= entries.length || toIndex < 0 || toIndex >= entries.length) return false;
         const before = structuredClone(entries);
-        const [item] = entries.splice(fromIndex, 1);
-        entries.splice(toIndex, 0, item);
-        UI.renderList();
-        const outcome = await this.commitEntries(target, before, 'drag-reorder');
+        // 副本上换位：失败后列表还是磁盘那份顺序，重试同样的拖动仍然生效
+        const after = structuredClone(entries);
+        const [item] = after.splice(fromIndex, 1);
+        after.splice(toIndex, 0, item);
+        const outcome = await this.commitEntries(target, before, after, 'drag-reorder');
         if (outcome.status === 'partial' || outcome.status === 'conflict' || outcome.status === 'failed') {
             await this.reportWriteOutcome(outcome);
             return false;
         }
+        if (outcome.status === 'ok' || outcome.status === 'none') await this.reloadCurrentBookQuietly(target.book);
         return true;
     },
 

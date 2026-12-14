@@ -1,0 +1,211 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
+import { createActionsHarness, entry, tick, loadNow } from './actions-harness.mjs';
+
+// R8：
+// 1) 首笔保存成功之后必须推进基线，在途期间的新编辑要按「已确认的内容」重放：
+//    A→B→C 不能把自己的 B 当成外部冲突，A→B→A 不能因为「和最初一样」就跳过。
+// 2) UID 被复用后，正文/关键词/order/depth/position 同样不能写到新条目上；
+//    同一条被外部改了内容、两边改的是不同字段时仍要照常合并。
+// 3) 排序弹窗与批量的首笔失败后，在原处再点一次必须真的重新发请求，而不是返回「没有变化」。
+
+async function readA(h) {
+    h.seed('A', [entry(0, 'A-0'), entry(1, 'A-1')]);
+    await loadNow(h, 'A');
+}
+
+test('在第一笔在途时继续编辑，写完后按确认内容重放（A→B→C）', async () => {
+    const h = createActionsHarness({ saveDelayMs: 30 });
+    await readA(h);
+
+    h.Actions.updateEntry(0, e => { e.content = 'B'; });
+    const inflight = h.Actions.flushPendingSave();
+    h.Actions.updateEntry(0, e => { e.content = 'C'; });   // 第一笔还没回来
+    await inflight;
+    await h.Actions.flushPendingSave();                      // 补写的第二轮（真实环境由 250ms 重试或防抖触发）
+
+    assert.equal(h.diskEntries('A')[0].content, 'C', '最后输入的 C 必须落盘');
+    assert.equal(h.Actions.hasPendingSave(), false, '两轮都结算后不该留待写');
+    // 第二轮必须从「已确认的 B」出发，而不是从最初的 A-0 出发
+    const second = h.diffs.at(-1);
+    assert.equal(second.before.find(e => e.uid === 0).content, 'B', '第二轮基线应是刚写成的 B');
+});
+
+test('改回原值也要真的写一次（A→B→A）', async () => {
+    const h = createActionsHarness({ saveDelayMs: 30 });
+    await readA(h);
+
+    h.Actions.updateEntry(0, e => { e.content = 'B'; });
+    const inflight = h.Actions.flushPendingSave();
+    h.Actions.updateEntry(0, e => { e.content = 'A-0'; });   // 改回初始值
+    await inflight;
+    await h.Actions.flushPendingSave();
+
+    assert.equal(h.diskEntries('A')[0].content, 'A-0', '磁盘不能停在 B');
+    assert.ok(h.diffs.length >= 2, '第二笔必须真的发出，而不是判成「没有变化」');
+    assert.equal(h.diffs.at(-1).before.find(e => e.uid === 0).content, 'B');
+});
+
+test('写入成功后只推进实际写入的字段，被拒的字段留在旧基线', async () => {
+    const h = createActionsHarness();
+    await readA(h);
+    const before = [entry(0, 'A-0')];
+    const sent = [{ ...entry(0, 'EDIT B'), disable: true }];
+
+    const partial = h.Actions.advanceBaseline(before, sent, { conflicts: [{ uid: 0, fields: ['disable'], staleIdentity: true }] });
+    assert.equal(partial[0].comment, 'EDIT B', '写成功的字段要推进，下一轮才会从 B 往前算');
+    assert.equal(partial[0].disable, false, '被拒的字段不能当成已落盘');
+
+    const clean = h.Actions.advanceBaseline(before, sent, { conflicts: [] });
+    assert.equal(clean[0].disable, true, '没有冲突时整条按写入值推进');
+
+    const deleted = h.Actions.advanceBaseline(before, sent, { conflicts: [{ uid: 0, fields: [], deleted: true }] });
+    assert.equal(deleted[0].comment, 'A-0', '磁盘上已删的条目不推进基线');
+});
+
+test('保存失败时基线不动：失败期间的编辑仍以首次基线重算', async () => {
+    const h = createActionsHarness();
+    await readA(h);
+
+    h.Actions.updateEntry(0, e => { e.content = 'first'; });
+    h.failSaves(true);
+    await assert.rejects(() => h.Actions.flushPendingSave());
+    h.Actions.updateEntry(0, e => { e.content = 'second'; });
+    h.failSaves(false);
+    await h.Actions.flushPendingSave();
+
+    assert.equal(h.diskEntries('A')[0].content, 'second');
+    assert.equal(h.Actions.hasPendingSave(), false);
+});
+
+test('排序保存失败后在原弹窗重试，必须重新发请求', async () => {
+    const h = createActionsHarness();
+    await readA(h);
+
+    h.failSaves(true);
+    const first = await h.Actions.saveEntryOrder(null, new Map([[0, 5], [1, 6]]));
+    assert.equal(first.status, 'failed');
+    const diffsAfterFirst = h.diffs.length;
+
+    h.failSaves(false);
+    const second = await h.Actions.saveEntryOrder(null, new Map([[0, 5], [1, 6]]));
+    assert.equal(second.status, 'ok', '重试要真正写入，而不是 none');
+    assert.equal(h.diffs.length, diffsAfterFirst + 1, '第二次必须是一次新的写请求');
+    assert.equal(h.diskEntries('A')[0].order, 5);
+    assert.equal(h.diskEntries('A')[1].order, 6);
+});
+
+test('批量首笔失败后共享列表没被污染，原处重试能写入', async () => {
+    const h = createActionsHarness();
+    await readA(h);
+
+    h.failSaves(true);
+    const first = await h.Actions.batchSetExcludeRecursion([0, 1], true);
+    assert.equal(first.status, 'failed');
+    // 失败不该改内存：卡片此时不能显示成「已启用」
+    assert.equal(h.state.entries.every(item => item.excludeRecursion !== true), true, '失败后共享列表要保持原样');
+
+    h.failSaves(false);
+    const second = await h.Actions.batchSetExcludeRecursion([0, 1], true);
+    assert.equal(second.status, 'ok');
+    assert.equal(h.diskEntries('A')[0].excludeRecursion, true);
+    assert.equal(h.diskEntries('A')[1].excludeRecursion, true);
+});
+
+// ---------- API 层：书级代次与三方合并 ----------
+
+function loadApi(disk) {
+    const source = readFileSync('api.js', 'utf8').replace(/^import .+;\n/gm, '').replace(/^export /gm, '');
+    const sample = {
+        console, structuredClone: v => structuredClone(v),
+        getContext: () => ({ getRequestHeaders: () => ({}), loadWorldInfo: async () => null, characters: [], characterId: 0 }),
+        getCharaFilename: () => 'a.png', world_info: { charLore: [] }, world_names: Object.keys(disk), selected_world_info: [],
+        CONFIG: {}, STATE: {}, logger: { info() {}, warn() {}, error() {}, debug() {} },
+        readBookFromDisk: async name => (name in disk ? JSON.parse(JSON.stringify(disk[name])) : null),
+        writeBookChecked: async (name, data) => { disk[name] = JSON.parse(JSON.stringify(data)); return true; },
+        stableStringify: value => JSON.stringify(value), forgetBook: () => {},
+        event_types: {}, eventSource: { on() {} }, AbortSignal, performance,
+        fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+        document: { getElementById: () => null, createElement: () => ({ style: {}, classList: { toggle() {} } }), body: { appendChild() {} } },
+        toastr: { error() {}, warning() {}, success() {} },
+    };
+    vm.createContext(sample);
+    vm.runInContext(`${source}\n;globalThis.__api = API; globalThis.__fp = entryFingerprint;`, sample);
+    return sample;
+}
+
+const baseEntry = () => ({ uid: 2, key: ['k2'], comment: '旧条目', content: '旧正文', order: 2, depth: 4, position: 4, disable: false });
+
+test('API：新条目复用同一 uid 后，五个字段都不能被旧列表写进去', async () => {
+    for (const field of ['content', 'key', 'order', 'depth', 'position']) {
+        // 磁盘上的 uid 2 是「本插件新建后又配成新名称」的条目，代次与旧条目不同
+        const disk = {
+            A: {
+                entries: {
+                    1: { uid: 1, key: ['k1'], comment: '留着的条目', content: '正文 1' },
+                    2: { ...baseEntry(), comment: 'NEW DISTINCT ENTRY' },
+                },
+                kelaodeEntryIds: { 1: 'T-keep', 2: 'T-new' },
+            },
+        };
+        const sample = loadApi(disk);
+        const before = [baseEntry()];                       // 旧列表里这条没有代次
+        const after = [{ ...baseEntry(), [field]: field === 'content' ? 'OLD TAB EDIT' : (field === 'key' ? ['OLD'] : 42) }];
+        const result = await sample.__api.saveEntryDiff('A', before, after);
+
+        assert.equal(result.changed, 0, `${field}: 不该写入`);
+        assert.equal(disk.A.entries['2'][field] == null || JSON.stringify(disk.A.entries['2'][field]) === JSON.stringify(baseEntry()[field]), true,
+            `${field}: 磁盘要保持第二页灌入的值`);
+        assert.equal(result.conflicts.some(item => item.uid === 2 && item.staleIdentity), true, `${field}: 要报身份冲突`);
+    }
+});
+
+test('API：同一条被外部改了正文、旧页改 order，两个改动都要留下', async () => {
+    const disk = { A: { entries: { 2: { ...baseEntry(), content: '外部新正文' } } } };
+    const sample = loadApi(disk);
+    const before = [baseEntry()];
+    const after = [{ ...baseEntry(), order: 42 }];          // 只改 order
+    const result = await sample.__api.saveEntryDiff('A', before, after);
+
+    assert.equal(result.changed, 1, '非重叠字段照常合并');
+    assert.equal(disk.A.entries['2'].order, 42, '旧页的 order 要落盘');
+    assert.equal(disk.A.entries['2'].content, '外部新正文', '外部改的正文要保住');
+});
+
+test('API：新建 / 复制会登记新代次，删除会清掉对应登记', async () => {
+    const disk = { A: { entries: { 1: { uid: 1, key: ['k'], comment: '源条目', content: 'x' } } } };
+    const sample = loadApi(disk);
+    const api = sample.__api;
+
+    const added = await api.createEntry('A', [{ comment: '新建条目', content: '' }]);
+    assert.equal(Array.isArray(added), true);
+    assert.equal(typeof disk.A.kelaodeEntryIds['2'], 'string', '新建要登记代次');
+    const createdTag = disk.A.kelaodeEntryIds['2'];
+
+    const copy = await api.copyEntry('A', 1, sample.__fp({ uid: 1, key: ['k'], comment: '源条目', content: 'x' }));
+    assert.equal(copy.ok, true);
+    assert.equal(typeof disk.A.kelaodeEntryIds['3'], 'string', '复制要登记新代次');
+    assert.notEqual(disk.A.kelaodeEntryIds['3'], createdTag, '副本是另一条');
+
+    const removed = await api.deleteEntries('A', [{ uid: 2, identity: sample.__fp({ ...disk.A.entries['2'], kelaodeEntryId: createdTag }) }]);
+    assert.equal(removed.removed, 1);
+    assert.equal(disk.A.kelaodeEntryIds['2'], undefined, '删除要清掉代次登记');
+});
+
+test('API：uid 复用后按 uid 删除旧条目会被指纹拒绝', async () => {
+    const disk = {
+        A: {
+            entries: { 2: { uid: 2, key: ['k2'], comment: 'NEW DISTINCT ENTRY', content: '旧正文' } },
+            kelaodeEntryIds: { 2: 'T-new' },
+        },
+    };
+    const sample = loadApi(disk);
+    const staleFingerprint = sample.__fp({ ...baseEntry(), kelaodeEntryId: 'T-old' });
+    const result = await sample.__api.deleteEntries('A', [{ uid: 2, identity: staleFingerprint }]);
+
+    assert.equal(result.removed, 0);
+    assert.deepEqual([...result.stale], [2]);
+    assert.ok(disk.A.entries['2'], '新条目不能被过期列表删掉');
+});

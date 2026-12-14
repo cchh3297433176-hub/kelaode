@@ -54,15 +54,20 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
     let nextDiff = null;
 
     const clone = value => JSON.parse(JSON.stringify(value));
-    // 与 api.js 的 entryIdentity 同口径（键序无关）
-    const identityOf = item => {
-        const stable = value => {
-            if (value === null || typeof value !== 'object') return JSON.stringify(value);
-            if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
-            return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
-        };
-        return stable({ key: item?.key ?? [], comment: item?.comment ?? '', content: item?.content ?? '' });
+    const stable = value => {
+        if (value === null || typeof value !== 'object') return JSON.stringify(value);
+        if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+        return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
     };
+    // 与 api.js 的 entryIdentity 同口径（键序无关）
+    const identityOf = item => stable({ key: item?.key ?? [], comment: item?.comment ?? '', content: item?.content ?? '' });
+    // 与 api.js 的 entryFingerprint 同口径：代次 + 三元组，删除/复制按它核对来源
+    const fingerprintOf = item => stable({
+        tag: item?.kelaodeEntryId ?? '',
+        key: item?.key ?? [],
+        comment: item?.comment ?? '',
+        content: item?.content ?? '',
+    });
     const diskEntries = name => (disk.has(name) ? clone(disk.get(name)) : null);
     const storeEntries = (name, entries) => disk.set(name, clone(entries));
 
@@ -131,7 +136,9 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
                 creates.push({ name, entries: clone(newEntries) });
                 const current = diskEntries(name);
                 if (!current) return false;
-                storeEntries(name, [...clone(newEntries), ...current]);
+                // 和 api.js 一样：新建条目带自己的代次
+                const tagged = clone(newEntries).map((item, index) => ({ ...item, kelaodeEntryId: `new-${Date.now()}-${index}` }));
+                storeEntries(name, [...tagged, ...current]);
                 return true;
             },
             deleteEntries: async (name, targets) => {
@@ -144,7 +151,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
                     if (!uids.includes(Number(item.uid))) return true;
                     const target = (targets || []).find(entry => Number(entry?.uid ?? entry) === Number(item.uid));
                     const expected = typeof target === 'object' && target !== null ? target.identity : null;
-                    if (expected && identityOf(item) !== expected) { stale.push(Number(item.uid)); return true; }
+                    if (expected && fingerprintOf(item) !== expected) { stale.push(Number(item.uid)); return true; }
                     return false;
                 });
                 storeEntries(name, remaining);
@@ -156,9 +163,9 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
                 if (!current) return { ok: false, reason: 'book-missing' };
                 const source = current.find(item => Number(item.uid) === Number(uid));
                 if (!source) return { ok: false, reason: 'deleted' };
-                if (identity && identityOf(source) !== identity) return { ok: false, reason: 'stale' };
+                if (identity && fingerprintOf(source) !== identity) return { ok: false, reason: 'stale' };
                 const maxUid = current.reduce((max, item) => Math.max(max, Number(item.uid) || 0), -1);
-                const copy = { ...clone(source), uid: maxUid + 1, comment: `${source.comment || '条目'} (副本)` };
+                const copy = { ...clone(source), uid: maxUid + 1, comment: `${source.comment || '条目'} (副本)`, kelaodeEntryId: `copy-${maxUid + 1}` };
                 storeEntries(name, [...clone(current), copy]);
                 return { ok: true, added: copy };
             },
@@ -206,6 +213,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
         logger: { info() {}, warn() {}, error() {} },
         EntryWrites,
         entryIdentity: identityOf,
+        entryFingerprint: fingerprintOf,
         TokenStats: {
             beginLoad: (identity, options) => {
                 tokenState.current = { identity, options };

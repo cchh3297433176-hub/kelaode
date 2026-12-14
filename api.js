@@ -22,6 +22,60 @@ export function entryIdentity(entry) {
     });
 }
 
+// 条目代次：本插件创建/复制条目时登记在**世界书顶层扩展块**里的 uid → 代次映射。
+// 为什么要放顶层而不是条目字段：原生编辑器或其他插件整条覆盖某个条目时，
+// 条目里的附加字段会被一起冲掉，而顶层扩展块是整对象写回，不会被这种写法定点清除。
+// 于是「这条被删掉后重建了另一条」能在代次上留下痕迹：同代次=同一条被编辑，
+// 代次不同=换了条目。读入时把代次挂到条目上，供指纹与合并判断使用。
+export const ENTRY_TAGS_KEY = 'kelaodeEntryIds';
+
+// 兼容旧调用：条目上如果被其它链路写过同名标记，也认。
+export const ENTRY_TAG = 'kelaodeEntryId';
+
+export function entryTagOf(entry) {
+    const tag = entry?.[ENTRY_TAG];
+    return typeof tag === 'string' && tag ? tag : '';
+}
+
+function randomEntryTag() {
+    const uuid = globalThis.crypto?.randomUUID;
+    if (typeof uuid === 'function') return uuid.call(globalThis.crypto);
+    return `ke-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function readEntryTags(data) {
+    const tags = data?.[ENTRY_TAGS_KEY];
+    return tags && typeof tags === 'object' && !Array.isArray(tags) ? tags : {};
+}
+
+/**
+ * 完整指纹：代次 + 正文三元组。删除、复制这类破坏性操作按它核对来源。
+ */
+export function entryFingerprint(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    return stableStringify({
+        tag: entryTagOf(entry),
+        key: entry.key ?? [],
+        comment: entry.comment ?? '',
+        content: entry.content ?? '',
+    });
+}
+
+/**
+ * 磁盘上这条，和「我改前看到的那条」是不是同一条：
+ *   same        同一条（两边代次相同，或都没有代次且三元组一致）
+ *   different   换了条目（代次不同，或只有一边有代次）—— 任何字段都不能落过去
+ *   unconfirmed 都没有代次、三元组又变了：分不清是同一格被外部编辑，还是换了条目
+ * 只有 same 允许随便合并；unconfirmed 仍然只放行非开关字段（保留正常的跨页不同字段合并）。
+ */
+function compareEntry(diskEntry, baseEntry, diskTag) {
+    const baseTag = entryTagOf(baseEntry);
+    const currentTag = diskTag || '';
+    if (currentTag && baseTag) return currentTag === baseTag ? 'same' : 'different';
+    if (currentTag || baseTag) return 'different';
+    return entryIdentity(diskEntry) === entryIdentity(baseEntry) ? 'same' : 'unconfirmed';
+}
+
 // 开关类字段：写错条目代价最直接（把别人的条目关掉），身份对不上时一律拒绝。
 const FLAG_FIELDS = new Set([
     'disable', 'constant', 'selective', 'excludeRecursion', 'preventRecursion',
@@ -335,7 +389,14 @@ export const API = {
         if (!data) throw new Error(`Worldbook ${name} not found`);
 
         const safeEntries = data.entries ? structuredClone(data.entries) : {};
-        const entries = Object.entries(safeEntries).map(([key, raw]) => this.normalizeEntry(raw, key));
+        const entryTags = readEntryTags(data);
+        const entries = Object.entries(safeEntries).map(([key, raw]) => {
+            const entry = this.normalizeEntry(raw, key);
+            // 代次挂在书级表上，读入时贴到条目上：后续指纹与三方合并都按它认身份
+            const tag = entryTags[String(entry.uid)] ?? entryTags[key];
+            if (typeof tag === 'string' && tag) entry[ENTRY_TAG] = tag;
+            return entry;
+        });
         return entries.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     },
 
@@ -387,6 +448,7 @@ export const API = {
         }
         const beforeByUid = new Map((before || []).map(item => [Number(item.uid), item]));
         const diskEntries = { ...(data.entries || {}) };
+        const entryTags = readEntryTags(data);
         let touched = 0;
         const changedUids = [];
         const conflicts = [];
@@ -402,7 +464,9 @@ export const API = {
                 if (changedByMe) conflicts.push({ uid, fields: [], deleted: true });
                 continue;
             }
-            const staleIdentity = beforeByUid.has(uid) && entryIdentity(disk) !== entryIdentity(prev);
+            const relation = beforeByUid.has(uid)
+                ? compareEntry(disk, beforeByUid.get(uid), entryTags[String(uid)] || entryTags[String(disk.uid)] || '')
+                : 'same';
             const patch = {};
             const conflicted = [];
             const blockedFlags = [];
@@ -413,15 +477,22 @@ export const API = {
                 const theirs = JSON.stringify(disk[field]);
                 if (mine === base) continue;                  // 这次没改这个字段
                 if (theirs === mine) continue;                // 两边改成一样
+                if (relation === 'different') {
+                    // uid 现在是另一条：正文、关键词、order、depth、position 一样会被写坏
+                    blockedFlags.push(field);
+                    continue;
+                }
                 if (theirs === base) {
-                    // uid 被复用（身份已变）时动开关，会关掉别人的条目：拒这一格
-                    if (staleIdentity && FLAG_FIELDS.has(field)) { blockedFlags.push(field); continue; }
+                    // 身份没确认时动开关，会关掉别人的条目：拒这一格；其余字段照常合并
+                    if (relation === 'unconfirmed' && FLAG_FIELDS.has(field)) { blockedFlags.push(field); continue; }
                     patch[field] = value;
                     continue;                                 // 只有我改了
                 }
                 conflicted.push(field);                       // 两边都改了，保留磁盘版本
             }
-            const fields = Object.keys(patch);
+            // 代次只由创建/复制写入；普通编辑不补，否则基线推进要跟着重建，
+            // 而且会把「用户改一个字段」变成「顺手改了别人的元数据」
+            const fields = Object.keys(patch).filter(field => field !== ENTRY_TAG);
             if (fields.length) {
                 diskEntries[uid] = { ...disk, ...structuredClone(patch) };
                 touched += 1;
@@ -458,15 +529,18 @@ export const API = {
             maxUid = Math.max(maxUid, Number.isFinite(value) ? value : Number(key) || 0);
         }
         const added = [];
+        const entryTags = { ...readEntryTags(diskData) };
         for (const raw of newEntriesArray) {
             maxUid += 1;
             const entry = structuredClone(raw);
             entry.uid = maxUid;
+            // 新条目登记自己的代次：别的页面里对旧 uid 的编辑不能落到它身上
+            entryTags[String(maxUid)] = randomEntryTag();
             entries[maxUid] = entry;
-            added.push(entry);
+            added.push({ ...structuredClone(entry), [ENTRY_TAG]: entryTags[String(maxUid)] });
         }
         if (!added.length) return false;
-        await writeBookChecked(name, { ...diskData, entries });
+        await writeBookChecked(name, { ...diskData, entries, [ENTRY_TAGS_KEY]: entryTags });
         return added;
     },
 
@@ -484,6 +558,7 @@ export const API = {
             return { ok: false, removed: 0, missing: [], stale: [] };
         }
         const entries = { ...(diskData.entries || {}) };
+        const entryTags = { ...readEntryTags(diskData) };
         let removed = 0;
         const missing = [];
         const stale = [];
@@ -492,12 +567,15 @@ export const API = {
             const expected = typeof target === 'object' && target !== null ? target.identity : null;
             const key = String(uid);
             if (!Object.prototype.hasOwnProperty.call(entries, key)) { missing.push(uid); continue; }
-            if (expected && entryIdentity(entries[key]) !== expected) { stale.push(uid); continue; }
+            // 指纹按「代次 + 三元组」算，代次从书级表补上
+            const candidate = entryTags[key] ? { ...entries[key], [ENTRY_TAG]: entryTags[key] } : entries[key];
+            if (expected && entryFingerprint(candidate) !== expected) { stale.push(uid); continue; }
             delete entries[key];
+            delete entryTags[key];
             removed += 1;
         }
         if (!removed) return { ok: true, removed: 0, missing, stale };
-        await writeBookChecked(name, { ...diskData, entries });
+        await writeBookChecked(name, { ...diskData, entries, [ENTRY_TAGS_KEY]: entryTags });
         return { ok: true, removed, missing, stale };
     },
 
@@ -513,9 +591,11 @@ export const API = {
             return { ok: false, reason: 'book-missing' };
         }
         const entries = { ...(diskData.entries || {}) };
+        const entryTags = { ...readEntryTags(diskData) };
         const source = entries[String(sourceUid)];
         if (!source) return { ok: false, reason: 'deleted' };
-        if (expectedIdentity && entryIdentity(source) !== expectedIdentity) return { ok: false, reason: 'stale' };
+        const sourceWithTag = entryTags[String(sourceUid)] ? { ...source, [ENTRY_TAG]: entryTags[String(sourceUid)] } : source;
+        if (expectedIdentity && entryFingerprint(sourceWithTag) !== expectedIdentity) return { ok: false, reason: 'stale' };
 
         let maxUid = -1;
         for (const [key, raw] of Object.entries(entries)) {
@@ -526,9 +606,11 @@ export const API = {
         const copy = structuredClone(source);
         copy.uid = maxUid;
         copy.comment = `${source.comment || '条目'} (副本)`;
+        // 副本是另一条：换新代次，旧列表对来源的编辑不会落到副本上
+        entryTags[String(maxUid)] = randomEntryTag();
         entries[maxUid] = copy;
-        await writeBookChecked(name, { ...diskData, entries });
-        return { ok: true, added: copy };
+        await writeBookChecked(name, { ...diskData, entries, [ENTRY_TAGS_KEY]: entryTags });
+        return { ok: true, added: { ...structuredClone(copy), [ENTRY_TAG]: entryTags[String(maxUid)] } };
     },
 
     async getAllBoundBookNames(forceRefresh = false) {
