@@ -30,8 +30,12 @@ export function stableStringify(value) {
 /**
  * 权威读取：直接读服务器上的文件，不吃 loadWorldInfo 的客户端缓存。
  * 另一页面已经保存过的内容在这里一定看得到。
+ *
+ * syncCache 默认 true，维持原有调用方的语义；会话路径传 false，
+ * 由它在确认「这份读仍然算数」之后再调 acceptBookSnapshot——
+ * 否则一份迟到的读会把宿主持久缓存也写脏。
  */
-export async function readBookFromDisk(name) {
+export async function readBookFromDisk(name, { syncCache = true } = {}) {
     if (!name) return null;
     const response = await fetch('/api/worldinfo/get', {
         method: 'POST',
@@ -45,16 +49,27 @@ export async function readBookFromDisk(name) {
     const data = await response.json();
     if (!data || typeof data !== 'object') return null;
     // 顺手把宿主缓存对齐到磁盘：原生编辑器和其他读取方看到的是刚读到的这份
-    worldInfoCache.set(name, data);
+    if (syncCache) acceptBookSnapshot(name, data);
     return data;
 }
 
 /**
- * 受检写入：等原生接口真的返回，检查状态码，再把宿主缓存对齐，最后回读核对。
- * 失败一律抛错，调用方据此保留待写快照与提示。
+ * 把一份已经被接受的快照同步进宿主缓存。只有确认「这份读仍然有效」的调用方可以调。
  */
-export async function writeBookChecked(name, data, { verify = true } = {}) {
-    if (!name || !data || typeof data !== 'object') throw new Error('写入参数无效');
+export function acceptBookSnapshot(name, data) {
+    if (!name || !data) return;
+    try { worldInfoCache.set(name, data); } catch { /* 缓存不是我们管理的 */ }
+}
+
+/**
+ * 只发写入：不碰缓存、不发事件、不回读。状态分开是因为后续处理完全不同——
+ *   sent     服务端返回 2xx
+ *   failed   服务端明确返回非 2xx
+ *   unknown  请求抛错/超时：可能已经写进服务端，绝不能自动重放结构性操作
+ *   not-sent 本地校验没过，请求根本没发出
+ */
+export async function postBook(name, data) {
+    if (!name || !data || typeof data !== 'object') return { status: 'not-sent', error: 'invalid-payload' };
     let response;
     try {
         response = await fetch('/api/worldinfo/edit', {
@@ -64,11 +79,24 @@ export async function writeBookChecked(name, data, { verify = true } = {}) {
             signal: AbortSignal.timeout(IO_TIMEOUT),
         });
     } catch (error) {
-        throw new Error(`世界书保存请求失败：${error?.message || error}`);
+        // 连接中断、超时、代理异常都可能发生在服务端已经接收之后，一律按「结果未知」处理
+        return { status: 'unknown', error: String(error?.message || error) };
     }
-    if (!response.ok) throw new Error(`保存世界书失败（HTTP ${response.status}）`);
+    if (!response.ok) return { status: 'failed', httpStatus: response.status };
+    return { status: 'sent', httpStatus: response.status };
+}
 
-    worldInfoCache.set(name, data);
+/**
+ * 受检写入：等原生接口真的返回，检查状态码，再把宿主缓存对齐，最后回读核对。
+ * 失败一律抛错，调用方据此保留待写快照与提示。会话路径不走这里，改用 postBook。
+ */
+export async function writeBookChecked(name, data, { verify = true } = {}) {
+    const posted = await postBook(name, data);
+    if (posted.status === 'not-sent') throw new Error('写入参数无效');
+    if (posted.status === 'unknown') throw new Error(`世界书保存请求失败：${posted.error || '结果未知'}`);
+    if (posted.status === 'failed') throw new Error(`保存世界书失败（HTTP ${posted.httpStatus}）`);
+
+    acceptBookSnapshot(name, data);
 
     selfWrite = name;
     try {

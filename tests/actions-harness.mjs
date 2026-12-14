@@ -1,6 +1,7 @@
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { EntryWrites } from '../worldbook-write-guard.js';
+import { SessionStore } from '../worldbook-session.js';
 
 // 直接跑真实的 actions.js（去掉 import/export 后放进沙箱），
 // ST/API/UI 换成可控桩；世界书内容放在一份内存「磁盘」里，
@@ -73,6 +74,14 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
 
     const sandbox = {
         console,
+        // 这些用例覆盖的是旧路径：开关固定成 legacy，不注册第二套写入链
+        localStorage: { getItem: () => 'legacy', setItem() {}, removeItem() {} },
+        SessionStore,
+        buildSessionPatch: () => ({ writes: new Map(), receipts: [] }),
+        applySessionWrites: data => data,
+        verifySessionPatch: receipts => receipts,
+        postBook: async () => ({ status: 'failed' }),
+        acceptBookSnapshot: () => {},
         setTimeout,
         clearTimeout,
         structuredClone: value => structuredClone(value),

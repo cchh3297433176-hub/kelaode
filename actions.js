@@ -4,11 +4,13 @@ import { getContext } from '../../../extensions.js';
 import { event_types, eventSource } from '../../../../script.js';
 import { getCharaFilename } from '../../../utils.js';
 import { CONFIG, STATE, THEME_KEY } from './state.js';
-import { API, entryFingerprint, setCharBindings, charSetAuxWorlds } from './api.js';
+import { API, FLAG_FIELDS, compareEntry, entryFingerprint, readEntryTags, setCharBindings, charSetAuxWorlds } from './api.js';
 import { UI } from './ui.js';
 import { logger } from './logger.js';
 import { EntryWrites } from './worldbook-write-guard.js';
-import { isSelfWrite, readBookFromDisk } from './worldbook-io.js';
+import { acceptBookSnapshot, isSelfWrite, postBook, readBookFromDisk } from './worldbook-io.js';
+import { SessionStore } from './worldbook-session.js';
+import { applySessionWrites, buildSessionPatch, verifySessionPatch } from './worldbook-session-writer.js';
 import { TokenStats } from './worldbook-tokens.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
 import { confirmBookUpdate, pickUpdateBook, requestRegexSync, saveBookChecked, updateBook, withWorldbookWriteLock } from './worldbook-regex.js';
@@ -38,6 +40,20 @@ const pendingWrites = new Map();
 let pendingFlush = null;
 let retryTimer = null;
 
+// R9 阶段 A：按书的会话。开关只在初始化时读一次，两条路径不并存（不重复注册监听、不重复写入、失败也不自动降级）。
+const SESSION_ENGINE_KEY = 'wb_save_engine_v9';
+const sessions = new SessionStore({ ttl: 30 * 60 * 1000, max: 8 });
+const sessionFlights = new Map();     // book -> 本轮正在写的 promise
+let useSessions = false;   // 未初始化时走旧路径，避免半初始化状态就开始写
+
+function readEngineChoice() {
+    try {
+        return localStorage.getItem(SESSION_ENGINE_KEY) !== 'legacy';
+    } catch {
+        return true;
+    }
+}
+
 // 书级操作单飞：改名、删除一次只跑一个。
 let bookOperation = null;
 
@@ -48,6 +64,7 @@ export const Actions = {
      * 失败不摘除记录（保留首次基线），所以后续成功不会把之前失败的那笔当成已存过。
      */
     async flushPendingSave({ waitForInflight = false } = {}) {
+        if (useSessions) return this.flushSessions({ waitForInflight });
         if (STATE.debouncer) {
             clearTimeout(STATE.debouncer);
             STATE.debouncer = null;
@@ -137,6 +154,203 @@ export const Actions = {
         });
     },
 
+    /**
+     * 会话引擎：按书单飞、全局写队列串行，界面上的切书与编辑不等别的书。
+     * 与旧路径互斥——开关在 init() 里定一次，失败也不自动降级。
+     */
+    engineName() {
+        return useSessions ? 'session' : 'legacy';
+    },
+
+    // 仅供隔离测试与回退：初始化阶段调用一次，运行中不允许来回切
+    setEngine(name) {
+        useSessions = name === 'session';
+        return useSessions;
+    },
+
+    sessionFor(book) {
+        return sessions.ensure(book);
+    },
+
+    async flushSessions({ waitForInflight = false } = {}) {
+        if (STATE.debouncer) {
+            clearTimeout(STATE.debouncer);
+            STATE.debouncer = null;
+        }
+        const books = [...sessions.all()]
+            .filter(session => session.intentCount() > 0 || session.state === 'failed')
+            .map(session => session.book);
+        if (!books.length) return true;
+        const results = await Promise.allSettled(
+            books.map(book => this.flushBookSession(book, { waitForInflight })),
+        );
+        const failed = results.find(item => item.status === 'rejected');
+        if (failed) throw failed.reason;
+        return true;
+    },
+
+    async flushBookSession(book, { waitForInflight = false } = {}) {
+        const session = sessions.ensure(book);
+        if (sessionFlights.has(book)) {
+            const inflight = sessionFlights.get(book);
+            return waitForInflight ? inflight : true;
+        }
+        // 上笔结果未知：等用户核对，不自动重放，也不阻塞别的书
+        if (session.state === 'unverified') return true;
+        if (!session.intentCount()) return true;
+
+        const flight = this.runSessionBatch(session);
+        sessionFlights.set(book, flight);
+        try {
+            return await flight;
+        } finally {
+            sessionFlights.delete(book);
+            // 本轮结束时还有没写完的就接着排：否则一次撞上在途 flight 就再没人接
+            if (session.intentCount()) {
+                session.retryStreak = (session.retryStreak || 0) + 1;
+                if (session.retryStreak <= 5) this.schedulePendingRetry();
+            } else {
+                session.retryStreak = 0;
+            }
+        }
+    },
+
+    async runSessionBatch(session) {
+        const batch = session.beginBatch();
+        if (!batch.intents.length) {
+            session.endBatch(batch);
+            return true;
+        }
+        let outcome;
+        try {
+            outcome = await withWorldbookWriteLock(() => this.sessionWriteStep(session, batch));
+        } catch (error) {
+            session.failBatch(batch, String(error?.message || error));
+            throw error;
+        }
+
+        try {
+            switch (outcome.status) {
+                case 'noop':
+                    session.applyReceipts(batch, outcome.receipts);
+                    await this.afterSessionReceipts(session);
+                    break;
+                case 'posted':
+                    await this.verifySessionWrite(session, batch, outcome);
+                    break;
+                case 'missing':
+                    session.applyReceipts(batch, batch.intents.map(intent => ({
+                        uid: intent.uid, field: intent.field, kind: 'reject', reason: 'missing-target',
+                    })));
+                    await this.afterSessionReceipts(session, { refresh: true });
+                    break;
+                case 'stale':
+                    session.endBatch(batch);
+                    break;
+                case 'unknown':
+                    session.markUnverified(batch, outcome.error);
+                    toastr.warning('保存结果未知，编辑已保留；请刷新核对后再继续');
+                    await this.afterSessionReceipts(session);
+                    break;
+                default:
+                    session.failBatch(batch, outcome.error);
+                    throw new Error(outcome.error || '保存失败');
+            }
+        } finally {
+            // 渲染或核对出错也必须把「还有没写完的」排上，否则草稿会静静躺着
+            if (session.intentCount()) this.schedulePendingRetry();
+        }
+        return true;
+    },
+
+    // 锁内：复核 → 权威读 → 算补丁 → 写。任何一步发现会话已换就退出，不写。
+    async sessionWriteStep(session, batch) {
+        if (session.epoch !== batch.epoch || session.incarnation !== batch.incarnation) return { status: 'stale' };
+        const token = session.beginRead();
+        let disk = null;
+        try {
+            disk = await readBookFromDisk(session.book, { syncCache: false });
+        } catch (error) {
+            return { status: 'failed', error: String(error?.message || error) };
+        }
+        if (!disk) return { status: 'missing' };
+        // 读发起之后有过确认写入，或已有更新的读：这一份不可信
+        if (!session.acceptRead(token)) return { status: 'stale' };
+
+        const plan = buildSessionPatch(disk, batch, { compareEntry, readEntryTags, flagFields: FLAG_FIELDS });
+        if (!plan.writes.size) return { status: 'noop', receipts: plan.receipts, disk };
+
+        const next = applySessionWrites(disk, plan.writes);
+        const posted = await postBook(session.book, next);
+        if (posted.status === 'sent') return { status: 'posted', receipts: plan.receipts, next, disk };
+        if (posted.status === 'unknown') return { status: 'unknown', error: posted.error, receipts: plan.receipts };
+        return { status: 'failed', error: posted.error || `HTTP ${posted.httpStatus}`, receipts: plan.receipts };
+    },
+
+    async verifySessionWrite(session, batch, outcome) {
+        const token = session.beginRead();
+        let disk = null;
+        try {
+            disk = await readBookFromDisk(session.book, { syncCache: false });
+        } catch {
+            disk = null;
+        }
+        if (!disk || !session.acceptRead(token, { strict: false })) {
+            // 写已经发出去了，但没能确认落盘：不推进起点，标未确认
+            session.markUnverified(batch, 'readback-failed');
+            toastr.warning('已提交写入但没能确认落盘，编辑已保留');
+            return;
+        }
+        const receipts = verifySessionPatch(disk, outcome.receipts);
+        session.applyReceipts(batch, receipts);
+        acceptBookSnapshot(session.book, disk);
+        session.observe(disk, session.beginRead());
+        const rejected = receipts.some(receipt => receipt.kind === 'conflict' || receipt.kind === 'reject');
+        await this.afterSessionReceipts(session, { refresh: rejected });
+    },
+
+    async afterSessionReceipts(session, { refresh = false } = {}) {
+        const conflicts = session.conflicts.list();
+        if (conflicts.length) {
+            const fields = [...new Set(conflicts.map(item => item.field))];
+            toastr.warning(`有 ${conflicts.length} 项编辑与磁盘不一致（${fields.join('、')}），已留在草稿里`);
+            refresh = true;      // 被拒的字段要从卡片上撤掉草稿，必须重绘
+        }
+        // 纯确认不重绘：视图内容本来就是用户看到的那份，千条级别重建整张列表是白花时间
+        if (!refresh || session.book !== STATE.currentBookName) return;
+        try { this.applySessionView(session); } catch (error) { logger.warn('会话视图刷新失败', { error: String(error?.message || error) }); }
+    },
+
+    applySessionView(session) {
+        const entries = session.materialize();
+        entries.sort((a, b) => {
+            const scoreA = this.getEntrySortScore(a);
+            const scoreB = this.getEntrySortScore(b);
+            if (scoreA !== scoreB) return scoreB - scoreA;
+            return (a.order ?? 0) - (b.order ?? 0) || a.uid - b.uid;
+        });
+        STATE.entries = entries;
+        STATE.entriesBookName = session.book;
+        if (EntryWrites.isLoading?.()) return;
+        EntryWrites.finishLoad(session.book, entries);
+        UI.renderList();
+        UI.updateHeaderInfo();
+    },
+
+    conflictsState() {
+        const out = [];
+        for (const session of sessions.all()) out.push(...session.conflicts.list());
+        return out;
+    },
+
+    dropSessionConflict(id) {
+        for (const session of sessions.all()) {
+            const taken = session.conflicts.take(id);
+            if (taken) return taken;
+        }
+        return null;
+    },
+
     schedulePendingRetry() {
         if (retryTimer || STATE.debouncer) return;
         retryTimer = setTimeout(() => {
@@ -149,10 +363,19 @@ export const Actions = {
     },
 
     hasPendingSave() {
+        if (useSessions) {
+            return [...sessions.all()].some(session => session.intentCount() > 0
+                || session.state === 'failed' || session.state === 'unverified');
+        }
         return pendingWrites.size > 0;
     },
 
     pendingSaveState() {
+        if (useSessions) {
+            return [...sessions.all()]
+                .filter(session => session.intentCount() > 0 || session.state !== 'clean')
+                .map(session => session.describe());
+        }
         return [...pendingWrites.values()].map(record => ({
             book: record.book,
             status: record.status,
@@ -305,7 +528,8 @@ export const Actions = {
      */
     scheduleEntrySave(target) {
         if (STATE.debouncer) clearTimeout(STATE.debouncer);
-        this.beginEntryRound(target);
+        if (useSessions) sessions.ensure(target.book).lastTouchedAt = Date.now();
+        else this.beginEntryRound(target);
         STATE.debouncer = setTimeout(() => {
             STATE.debouncer = null;
             this.flushPendingSave().catch(() => {
@@ -337,6 +561,8 @@ export const Actions = {
 
     async init() {
         if (STATE.isInitialized) return;
+        // 引擎开关只在这里读一次：之后不再切换，也不因为某次失败自动降级
+        useSessions = readEngineChoice();
         UI.initTooltips();
         this.registerCharDeleteListener();
 
@@ -354,6 +580,14 @@ export const Actions = {
             if (STATE.currentBookName !== name) return;
             // 自己刚写完的那一份：面板里已经是磁盘上的内容，不必再整本重载
             if (isSelfWrite(name)) return;
+            if (useSessions) {
+                // 会话引擎只做失效标记，不整本重读：重载会把编辑起点和草稿一起冲掉。
+                // 真正的合并发生在下一次权威读（保存或用户主动刷新）时。
+                const session = sessions.get(name);
+                if (session) session.lastTouchedAt = Date.now();
+                if (STATE.editLock) STATE.pendingReload = true;
+                return;
+            }
             if (STATE.editLock) {
                 // 编辑锁开启中：先记下有更新待应用，暂不刷新/重排，避免打断正在编辑的输入框
                 STATE.pendingReload = true;
@@ -589,13 +823,19 @@ export const Actions = {
         const intent = this.beginLoadIntent(name);
         // 换书即收回旧列表的写权：加载期间的编辑、排序、批量都落不到新书上
         EntryWrites.beginLoad(name);
-        try {
-            await this.flushPendingSave();
-        } catch {
-            // 保存失败时不带着未落盘的编辑去换书：这次加载取消，面板保持原样
-            this.dropLoadIntent(intent);
-            toastr.error(`"${name}" 加载取消：上一本书的条目尚未保存`);
-            return;
+        if (useSessions) {
+            // 只结这本书自己那笔；不等在途、也不因为别的书失败而取消这次切换。
+            // 本书没结算的意图留在会话里，回来时按草稿恢复。
+            this.flushBookSession(name, { waitForInflight: false }).catch(() => {});
+        } else {
+            try {
+                await this.flushPendingSave();
+            } catch {
+                // 保存失败时不带着未落盘的编辑去换书：这次加载取消，面板保持原样
+                this.dropLoadIntent(intent);
+                toastr.error(`"${name}" 加载取消：上一本书的条目尚未保存`);
+                return;
+            }
         }
         if (!this.intentIsCurrent(intent)) {
             this.dropLoadIntent(intent);
@@ -610,7 +850,30 @@ export const Actions = {
         document.getElementById('wb-regex-editor')?.replaceChildren();
 
         try {
-            const loadedEntries = await API.loadBook(name);
+            let loadedEntries;
+            let rawData = null;
+            if (useSessions) {
+                try {
+                    rawData = await readBookFromDisk(name, { syncCache: false });
+                } catch (error) {
+                    logger.warn('权威读取失败，退回宿主缓存', { book: name, error: String(error?.message || error) });
+                }
+                if (!rawData) rawData = await getContext().loadWorldInfo(name);
+                if (!rawData) throw new Error(`Worldbook ${name} not found`);
+                const session = this.sessionFor(name);
+                const token = session.beginRead();
+                if (!session.observe(rawData, token)) {
+                    // 过期读：不采用、不写宿主缓存、不渲染
+                    this.dropLoadIntent(intent);
+                    return;
+                }
+                acceptBookSnapshot(name, rawData);
+                loadedEntries = Object.entries(rawData.entries || {})
+                    .map(([key, raw]) => API.normalizeEntry(raw, key))
+                    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+            } else {
+                loadedEntries = await API.loadBook(name);
+            }
             // 回包后复核：ABA、换角色、关面板、删书都会让这次意图失效
             if (!this.intentIsCurrent(intent) || !this.isBookAlive(name)) {
                 // 只有这次意图仍是最新时才清列表状态：过期加载不能把新加载的授权擦掉
@@ -622,7 +885,11 @@ export const Actions = {
                 return;
             }
 
-            STATE.entries = loadedEntries;
+            // 会话引擎的视图是派生物的：observed 之上叠 confirmed 与 intents，
+            // 所以重载不会把本地草稿冲掉，也不会把磁盘里的旧值当成新编辑
+            STATE.entries = useSessions
+                ? this.sessionFor(name).materialize()
+                : loadedEntries;
             STATE.entriesBookName = name;
             STATE.entriesIntentId = intent.id;
             STATE.entries.sort((a, b) => {
@@ -684,13 +951,26 @@ export const Actions = {
         const entry = target.entries.find(e => e.uid === uid);
         if (!entry) return false;
 
-        // 基线必须在动手之前拍：第一次编辑时记下「改前的样子」，
-        // 之后同一本书的编辑沿用它，失败过的值不会被当成已保存的基线
-        const record = this.beginEntryRound(target);
-
-        updater(entry);
-        record.revision += 1;
-        record.entries = target.entries;
+        if (useSessions) {
+            // 会话引擎：先记下改前的值，交给 updater 之后就按字段记意图。
+            // 视图这一份仍就地更新（输入框要立刻反映），但真源是 session.intents。
+            const before = { ...entry };
+            updater(entry);
+            const session = this.sessionFor(target.book);
+            for (const field of Object.keys(entry)) {
+                if (field === 'uid') continue;
+                if (JSON.stringify(before[field]) !== JSON.stringify(entry[field])) {
+                    session.setIntent(entry.uid, field, entry[field]);
+                }
+            }
+        } else {
+            // 基线必须在动手之前拍：第一次编辑时记下「改前的样子」，
+            // 之后同一本书的编辑沿用它，失败过的值不会被当成已保存的基线
+            const record = this.beginEntryRound(target);
+            updater(entry);
+            record.revision += 1;
+            record.entries = target.entries;
+        }
         UI.updateCardStatus && UI.updateCardStatus(uid);
         UI.renderGlobalStats();
 
@@ -735,12 +1015,31 @@ export const Actions = {
             this.rejectEntryWrite(origin);
             return null;
         }
-        try {
-            await this.flushPendingSave({ waitForInflight: true });
-        } catch {
-            this.rejectEntryWrite(origin);
-            toastr.error('条目尚未保存，操作已取消');
-            return null;
+        if (useSessions) {
+            const session = sessions.ensure(token.book);
+            // 上笔结果未知或这书还没结清：阻止受影响的结构操作，不自动执行积压
+            if (session.state === 'unverified') {
+                toastr.warning('上一笔保存结果未确认，请刷新核对后再操作');
+                return null;
+            }
+            try {
+                await this.flushBookSession(token.book, { waitForInflight: true });
+            } catch {
+                toastr.error('条目尚未保存，操作已取消');
+                return null;
+            }
+            if (session.intentCount() > 0 || session.state === 'failed') {
+                toastr.error('条目尚未保存，操作已取消');
+                return null;
+            }
+        } else {
+            try {
+                await this.flushPendingSave({ waitForInflight: true });
+            } catch {
+                this.rejectEntryWrite(origin);
+                toastr.error('条目尚未保存，操作已取消');
+                return null;
+            }
         }
         const verified = this.verifiedEntryTarget(origin, token);
         if (!verified) {

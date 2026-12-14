@@ -43,7 +43,7 @@ function randomEntryTag() {
     return `ke-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function readEntryTags(data) {
+export function readEntryTags(data) {
     const tags = data?.[ENTRY_TAGS_KEY];
     return tags && typeof tags === 'object' && !Array.isArray(tags) ? tags : {};
 }
@@ -68,7 +68,7 @@ export function entryFingerprint(entry) {
  *   unconfirmed 都没有代次、三元组又变了：分不清是同一格被外部编辑，还是换了条目
  * 只有 same 允许随便合并；unconfirmed 仍然只放行非开关字段（保留正常的跨页不同字段合并）。
  */
-function compareEntry(diskEntry, baseEntry, diskTag) {
+export function compareEntry(diskEntry, baseEntry, diskTag) {
     const baseTag = entryTagOf(baseEntry);
     const currentTag = diskTag || '';
     if (currentTag && baseTag) return currentTag === baseTag ? 'same' : 'different';
@@ -77,7 +77,7 @@ function compareEntry(diskEntry, baseEntry, diskTag) {
 }
 
 // 开关类字段：写错条目代价最直接（把别人的条目关掉），身份对不上时一律拒绝。
-const FLAG_FIELDS = new Set([
+export const FLAG_FIELDS = new Set([
     'disable', 'constant', 'selective', 'excludeRecursion', 'preventRecursion',
     'delayUntilRecursion', 'useProbability', 'vectorized', 'addMemo',
     'caseSensitive', 'matchWholeWords', 'useGroupScoring',
