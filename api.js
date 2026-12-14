@@ -10,6 +10,25 @@ import { forgetBook, readBookFromDisk, stableStringify, writeBookChecked } from 
 /**
  * [兼容性 Polyfill] 更新角色主要世界书
  */
+// 条目身份：正文 / 关键词 / 名称这三样决定「这是哪一条」。
+// UID 会被原生编辑器和其他插件重新分配，单独用 uid 认条目会把别人的新条目当成旧的。
+// order、depth、开关这类字段会被别处正常调整，不参与身份判断，否则正常编辑会被过度拦截。
+export function entryIdentity(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    return stableStringify({
+        key: entry.key ?? [],
+        comment: entry.comment ?? '',
+        content: entry.content ?? '',
+    });
+}
+
+// 开关类字段：写错条目代价最直接（把别人的条目关掉），身份对不上时一律拒绝。
+const FLAG_FIELDS = new Set([
+    'disable', 'constant', 'selective', 'excludeRecursion', 'preventRecursion',
+    'delayUntilRecursion', 'useProbability', 'vectorized', 'addMemo',
+    'caseSensitive', 'matchWholeWords', 'useGroupScoring',
+]);
+
 let boundScan = null;
 const primaryWrites = new Set();
 const selectedAvatar = () => {
@@ -355,18 +374,21 @@ export const API = {
      * 只把「改动过的字段」三方合并回磁盘上的当前内容：
      * 改前快照 = 加载时看到的样子，磁盘 = 权威当前内容，改后 = 面板里的样子。
      * 只有自己改过、磁盘没动过的字段才写；两边都改过的保留磁盘版本并报冲突。
-     * 返回 { ok, changed, conflicts }：目标书没了 ok=false。
+     * 磁盘上那条的身份（正文/关键词/名称）变了、而这次要动的是开关字段时，
+     * 说明 uid 很可能被复用过，一律拒绝这一格，避免把别人的条目关掉。
+     * 返回 { ok, changed, changedUids, conflicts }：目标书没了 ok=false。
      */
     async saveEntryDiff(name, before, after) {
-        if (!name || !Array.isArray(after)) return { ok: false, changed: 0, conflicts: [] };
+        if (!name || !Array.isArray(after)) return { ok: false, changed: 0, changedUids: [], conflicts: [] };
         const data = await readBookFromDisk(name);
         if (!data) {
             logger.warn(`Save aborted: "${name}" 已不存在`);
-            return { ok: false, changed: 0, conflicts: [] };
+            return { ok: false, changed: 0, changedUids: [], conflicts: [] };
         }
         const beforeByUid = new Map((before || []).map(item => [Number(item.uid), item]));
         const diskEntries = { ...(data.entries || {}) };
         let touched = 0;
+        const changedUids = [];
         const conflicts = [];
 
         for (const entry of after) {
@@ -380,8 +402,10 @@ export const API = {
                 if (changedByMe) conflicts.push({ uid, fields: [], deleted: true });
                 continue;
             }
+            const staleIdentity = beforeByUid.has(uid) && entryIdentity(disk) !== entryIdentity(prev);
             const patch = {};
             const conflicted = [];
+            const blockedFlags = [];
             for (const [field, value] of Object.entries(entry)) {
                 if (field === 'uid') continue;
                 const mine = JSON.stringify(value);
@@ -389,20 +413,32 @@ export const API = {
                 const theirs = JSON.stringify(disk[field]);
                 if (mine === base) continue;                  // 这次没改这个字段
                 if (theirs === mine) continue;                // 两边改成一样
-                if (theirs === base) { patch[field] = value; continue; }  // 只有我改了
+                if (theirs === base) {
+                    // uid 被复用（身份已变）时动开关，会关掉别人的条目：拒这一格
+                    if (staleIdentity && FLAG_FIELDS.has(field)) { blockedFlags.push(field); continue; }
+                    patch[field] = value;
+                    continue;                                 // 只有我改了
+                }
                 conflicted.push(field);                       // 两边都改了，保留磁盘版本
             }
             const fields = Object.keys(patch);
             if (fields.length) {
                 diskEntries[uid] = { ...disk, ...structuredClone(patch) };
                 touched += 1;
+                changedUids.push(uid);
             }
-            if (conflicted.length) conflicts.push({ uid, fields: conflicted });
+            if (conflicted.length || blockedFlags.length) {
+                conflicts.push({
+                    uid,
+                    fields: [...conflicted, ...blockedFlags],
+                    ...(blockedFlags.length ? { staleIdentity: true } : {}),
+                });
+            }
         }
 
-        if (!touched) return { ok: true, changed: 0, conflicts };
+        if (!touched) return { ok: true, changed: 0, changedUids, conflicts };
         await writeBookChecked(name, { ...data, entries: diskEntries });
-        return { ok: true, changed: touched, conflicts };
+        return { ok: true, changed: touched, changedUids, conflicts };
     },
 
     /**
@@ -436,25 +472,63 @@ export const API = {
 
     /**
      * 删除条目：同样以磁盘为基准，另一页面新增的条目不会被带着丢掉。
+     * 每个目标都带「原条目身份」：UID 可能被原生编辑器或其他插件重新分配，
+     * 身份对不上就拒绝删除，而不是按 uid 删掉现在那一条。
+     * 目标可以是裸 uid（兼容旧调用），也可以是 { uid, identity }。
+     * 返回 { ok, removed, missing, stale }。
      */
     async deleteEntries(name, uidsToDelete) {
         const diskData = await readBookFromDisk(name);
         if (!diskData) {
             logger.warn(`Delete aborted: "${name}" 已不存在`);
-            return false;
+            return { ok: false, removed: 0, missing: [], stale: [] };
         }
         const entries = { ...(diskData.entries || {}) };
         let removed = 0;
-        for (const uid of uidsToDelete || []) {
+        const missing = [];
+        const stale = [];
+        for (const target of uidsToDelete || []) {
+            const uid = Number(typeof target === 'object' && target !== null ? target.uid : target);
+            const expected = typeof target === 'object' && target !== null ? target.identity : null;
             const key = String(uid);
-            if (Object.prototype.hasOwnProperty.call(entries, key)) {
-                delete entries[key];
-                removed += 1;
-            }
+            if (!Object.prototype.hasOwnProperty.call(entries, key)) { missing.push(uid); continue; }
+            if (expected && entryIdentity(entries[key]) !== expected) { stale.push(uid); continue; }
+            delete entries[key];
+            removed += 1;
         }
-        if (!removed) return true;
+        if (!removed) return { ok: true, removed: 0, missing, stale };
         await writeBookChecked(name, { ...diskData, entries });
-        return true;
+        return { ok: true, removed, missing, stale };
+    },
+
+    /**
+     * 复制条目：必须先确认磁盘上那一条还是用户看到的同一条。
+     * UID 被复用后，旧列表里的正文会把别人的新条目复制出来——这里直接拒绝并说明原因。
+     * 返回 { ok, added } 或 { ok:false, reason: 'book-missing'|'deleted'|'stale' }。
+     */
+    async copyEntry(name, sourceUid, expectedIdentity) {
+        const diskData = await readBookFromDisk(name);
+        if (!diskData) {
+            logger.warn(`Copy aborted: "${name}" 已不存在`);
+            return { ok: false, reason: 'book-missing' };
+        }
+        const entries = { ...(diskData.entries || {}) };
+        const source = entries[String(sourceUid)];
+        if (!source) return { ok: false, reason: 'deleted' };
+        if (expectedIdentity && entryIdentity(source) !== expectedIdentity) return { ok: false, reason: 'stale' };
+
+        let maxUid = -1;
+        for (const [key, raw] of Object.entries(entries)) {
+            const value = Number(raw?.uid);
+            maxUid = Math.max(maxUid, Number.isFinite(value) ? value : Number(key) || 0);
+        }
+        maxUid += 1;
+        const copy = structuredClone(source);
+        copy.uid = maxUid;
+        copy.comment = `${source.comment || '条目'} (副本)`;
+        entries[maxUid] = copy;
+        await writeBookChecked(name, { ...diskData, entries });
+        return { ok: true, added: copy };
     },
 
     async getAllBoundBookNames(forceRefresh = false) {

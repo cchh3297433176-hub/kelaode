@@ -4,11 +4,11 @@ import { getContext } from '../../../extensions.js';
 import { event_types, eventSource } from '../../../../script.js';
 import { getCharaFilename } from '../../../utils.js';
 import { CONFIG, STATE, THEME_KEY } from './state.js';
-import { API, setCharBindings, charSetAuxWorlds } from './api.js';
+import { API, entryIdentity, setCharBindings, charSetAuxWorlds } from './api.js';
 import { UI } from './ui.js';
 import { logger } from './logger.js';
 import { EntryWrites } from './worldbook-write-guard.js';
-import { isSelfWrite } from './worldbook-io.js';
+import { isSelfWrite, readBookFromDisk } from './worldbook-io.js';
 import { TokenStats } from './worldbook-tokens.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
 import { confirmBookUpdate, pickUpdateBook, requestRegexSync, saveBookChecked, updateBook, withWorldbookWriteLock } from './worldbook-regex.js';
@@ -24,63 +24,131 @@ let contextEpoch = 0;
 // 已被删掉的书：迟到的读回不能重新授权，迟到的保存不能把它建回来。
 const deletedBooks = new Set();
 
-// 防抖里的那次保存：书、改前快照、改后列表。失败时留着，能重试。
-let pendingEntryWrite = null;
+/**
+ * 按书的待写状态。一条记录 = 一轮还没确认落盘的编辑：
+ *   book    目标书
+ *   before  这一轮首次编辑前的基线（不可变，只用来算 diff）
+ *   entries 面板里的当前列表（后续编辑就地改这份数组）
+ *   status  dirty 排队 / inflight 在途 / failed 失败待重试
+ * 失败时记录不摘除，后续编辑只会更新 entries，不会把 before 换成「已经含未保存值」的新快照；
+ * 只有确认落盘（并把写出去的快照与当前列表比对一致）才删除。
+ */
+const pendingWrites = new Map();
+let pendingFlush = null;
+let retryTimer = null;
 
 // 书级操作单飞：改名、删除一次只跑一个。
 let bookOperation = null;
 
 export const Actions = {
     /**
-     * 把还在防抖里的编辑合并回磁盘。只写改动过的字段，不新增/删除条目。
-     * 失败时保留待写快照，调用方可以重试；不会静默丢编辑。
+     * 把还没确认落盘的编辑写回磁盘。只写改动过的字段，不新增/删除条目。
+     * 同一时刻只跑一轮：在途期间的新编辑会留在同一份记录里，等这轮结束后再带上，
+     * 失败不摘除记录（保留首次基线），所以后续成功不会把之前失败的那笔当成已存过。
      */
-    async flushPendingSave() {
+    async flushPendingSave({ waitForInflight = false } = {}) {
         if (STATE.debouncer) {
             clearTimeout(STATE.debouncer);
             STATE.debouncer = null;
         }
-        const pending = pendingEntryWrite;
-        if (!pending) return true;
-        // 先摘下来：这一次 flush 已经接手，别的调用不该再写一遍
-        pendingEntryWrite = null;
-        if (deletedBooks.has(pending.book)) {
-            logger.warn(`条目保存取消："${pending.book}" 已删除`);
-            return false;
+        if (!pendingWrites.size && !pendingFlush) return true;
+        if (pendingFlush) {
+            // 已经有一轮在写：等不等它由调用方决定。
+            // 换书加载不等（进得去的页面先连上），导入/导出/结构操作/上下文切换要等。
+            return waitForInflight ? pendingFlush : true;
         }
-        try {
-            const result = await withWorldbookWriteLock(
-                () => API.saveEntryDiff(pending.book, pending.before, pending.entries),
-            );
-            this.lastSaveError = null;
-            // ok=false 表示目标书已经不在了：不重试、也不重建
-            if (result?.ok === false) return false;
-            if (result?.conflicts?.length) {
-                // 两边都改过的字段保留磁盘版本：不静默覆盖别的页面，也不假装保存成功
-                const fields = new Set(result.conflicts.flatMap(item => item.fields));
-                toastr.warning(`有 ${result.conflicts.length} 条条目已在别处被修改或删除，保留了磁盘上的版本`);
-                logger.warn('条目保存存在外部改动', {
-                    book: pending.book,
-                    uids: result.conflicts.map(item => item.uid),
-                    fields: [...fields],
-                });
-                if (STATE.currentBookName === pending.book) {
-                    try { await this.loadBook(pending.book); }
-                    catch (error) { logger.warn('外部改动后重载失败', error); }
+
+        pendingFlush = (async () => {
+            let failure = null;
+            for (const record of [...pendingWrites.values()]) {
+                if (deletedBooks.has(record.book)) {
+                    pendingWrites.delete(record.book);
+                    logger.warn(`条目保存取消："${record.book}" 已删除`);
+                    continue;
+                }
+                record.status = 'inflight';
+                // 这份快照是这一次真正发出去的内容；写完比对 revision，
+                // 不一致说明写期间又改了，记录留着让下一轮补上
+                const revision = record.revision;
+                const sent = structuredClone(record.entries);
+                try {
+                    const result = await withWorldbookWriteLock(
+                        () => API.saveEntryDiff(record.book, record.before, sent),
+                    );
+                    this.lastSaveError = null;
+                    // ok=false：目标书已经不在了，不重试、也不重建
+                    if (result?.ok !== false) {
+                        await this.handleMergeConflicts(record.book, result?.conflicts || []);
+                        if (record.revision === revision) {
+                            pendingWrites.delete(record.book);
+                        } else {
+                            record.status = 'dirty';
+                        }
+                    } else {
+                        pendingWrites.delete(record.book);
+                    }
+                } catch (error) {
+                    record.status = 'failed';
+                    record.error = String(error?.message || error);
+                    this.lastSaveError = { book: record.book, message: record.error };
+                    logger.error('条目保存失败', error);
+                    failure = failure || error;
                 }
             }
+            if (failure) throw failure;
+            // 写成功了但记录还在（写期间又编辑过）：马上补一轮，别把这次编辑留到下次换书才写
+            if (pendingWrites.size) this.schedulePendingRetry();
             return true;
-        } catch (error) {
-            // 放回去：失败后还能重试，编辑不丢
-            if (!pendingEntryWrite) pendingEntryWrite = pending;
-            this.lastSaveError = { book: pending.book, message: String(error?.message || error) };
-            logger.error('条目保存失败', error);
-            throw error;
-        }
+        })().finally(() => { pendingFlush = null; });
+        return pendingFlush;
+    },
+
+    schedulePendingRetry() {
+        if (retryTimer || STATE.debouncer) return;
+        retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (!pendingWrites.size) return;
+            this.flushPendingSave({ waitForInflight: true }).catch(() => {
+                toastr.error('条目保存失败，编辑还在，可重试');
+            });
+        }, 250);
     },
 
     hasPendingSave() {
-        return !!pendingEntryWrite;
+        return pendingWrites.size > 0;
+    },
+
+    pendingSaveState() {
+        return [...pendingWrites.values()].map(record => ({
+            book: record.book,
+            status: record.status,
+            error: record.error || null,
+        }));
+    },
+
+    /**
+     * 合并冲突的处理：保留磁盘版本，提示用户，并按磁盘重载面板。
+     */
+    async handleMergeConflicts(book, conflicts) {
+        if (!conflicts?.length) return;
+        const fields = new Set(conflicts.flatMap(item => item.fields || []));
+        const stale = conflicts.some(item => item.staleIdentity);
+        toastr.warning(stale
+            ? `有 ${conflicts.length} 条条目的身份已变化（可能被重新分配了 uid），没有写入`
+            : `有 ${conflicts.length} 条条目已在别处被修改或删除，保留了磁盘上的版本`);
+        logger.warn('条目保存存在外部改动', {
+            book,
+            uids: conflicts.map(item => item.uid),
+            fields: [...fields],
+            stale,
+        });
+        await this.reloadCurrentBookQuietly(book);
+    },
+
+    async reloadCurrentBookQuietly(book) {
+        if (!book || STATE.currentBookName !== book) return;
+        try { await this.loadBook(book); }
+        catch (error) { logger.warn('外部改动后重载失败', error); }
     },
 
     /**
@@ -109,34 +177,98 @@ export const Actions = {
 
     /**
      * 一次落盘：目标、版本和「改前的样子」都要对得上。
+     * 返回写入结果（ok / status / changed / changedUids / conflicts），不再只给布尔值：
+     * 排序和批量要据此区分全成、部分成功、冲突、失败与没有变化。
      */
     async commitEntries(target, before, origin) {
         if (!EntryWrites.stillOwned(target) || target.entries !== STATE.entries) {
             this.rejectEntryWrite(origin);
-            return false;
+            return { ok: false, status: 'rejected', changed: 0, changedUids: [], conflicts: [] };
         }
         if (deletedBooks.has(target.book)) {
             logger.warn(`条目写入取消："${target.book}" 已删除`);
-            return false;
+            return { ok: false, status: 'rejected', changed: 0, changedUids: [], conflicts: [] };
         }
-        const result = await withWorldbookWriteLock(
-            () => API.saveEntryDiff(target.book, before, target.entries),
-        );
-        return result?.ok !== false;
+        try {
+            const result = await withWorldbookWriteLock(
+                () => API.saveEntryDiff(target.book, before, target.entries),
+            );
+            if (result?.ok === false) {
+                return { ok: false, status: 'failed', changed: 0, changedUids: [], conflicts: [], book: target.book };
+            }
+            const conflicts = result?.conflicts || [];
+            const changed = result?.changed || 0;
+            const status = conflicts.length ? (changed ? 'partial' : 'conflict') : (changed ? 'ok' : 'none');
+            return {
+                ok: true, status, changed, changedUids: result?.changedUids || [], conflicts, book: target.book,
+            };
+        } catch (error) {
+            this.lastSaveError = { book: target.book, message: String(error?.message || error) };
+            logger.error('条目保存失败', error);
+            return {
+                ok: false, status: 'failed', changed: 0, changedUids: [], conflicts: [],
+                book: target.book, error: String(error?.message || error),
+            };
+        }
     },
 
     /**
-     * 排一次防抖保存。改前快照只取一次：同一轮编辑合并成一次 diff。
+     * 把写入结果按实际落盘情况说清楚，并在部分/冲突时按磁盘重载面板。
+     */
+    async reportWriteOutcome(outcome, { success, none } = {}) {
+        if (!outcome) return;
+        switch (outcome.status) {
+            case 'ok':
+                if (success) toastr.success(success);
+                await this.reloadCurrentBookQuietly(outcome.book);
+                break;
+            case 'none':
+                if (none) toastr.info(none);
+                break;
+            case 'partial':
+                toastr.warning(`${outcome.changed} 项已保存，${outcome.conflicts.length} 项已有外部修改，未写入`);
+                await this.reloadCurrentBookQuietly(outcome.book);
+                break;
+            case 'conflict':
+                toastr.warning(`${outcome.conflicts.length} 项已有外部修改或已被删除，未写入`);
+                await this.reloadCurrentBookQuietly(outcome.book);
+                break;
+            case 'failed':
+                toastr.error('保存失败，编辑还在，可重试');
+                break;
+            case 'rejected':
+                break;
+        }
+    },
+
+    /**
+     * 一轮编辑开始：第一次编辑时拍基线。之后同一本书的编辑沿用它，
+     * 这样即使中间某次保存失败，后面再编辑也不会把失败的那笔算进基线里。
+     */
+    beginEntryRound(target) {
+        const existing = pendingWrites.get(target.book);
+        if (existing) {
+            existing.entries = target.entries;
+            return existing;
+        }
+        const record = {
+            book: target.book,
+            before: structuredClone(target.entries),
+            entries: target.entries,
+            status: 'dirty',
+            error: null,
+            revision: 0,
+        };
+        pendingWrites.set(target.book, record);
+        return record;
+    },
+
+    /**
+     * 排一次防抖保存。基线只在本轮第一次编辑前拍一次。
      */
     scheduleEntrySave(target) {
         if (STATE.debouncer) clearTimeout(STATE.debouncer);
-        if (!pendingEntryWrite || pendingEntryWrite.book !== target.book) {
-            pendingEntryWrite = {
-                book: target.book,
-                before: structuredClone(target.entries),
-                entries: target.entries,
-            };
-        }
+        this.beginEntryRound(target);
         STATE.debouncer = setTimeout(() => {
             STATE.debouncer = null;
             this.flushPendingSave().catch(() => {
@@ -214,7 +346,7 @@ export const Actions = {
     async handleContextSwitch(origin) {
         contextEpoch += 1;
         try {
-            await this.flushPendingSave();
+            await this.flushPendingSave({ waitForInflight: true });
         } catch {
             // 保存失败不阻断上下文切换，但待写快照留着，用户能看到提示
             toastr.error('切换前保存失败，编辑还在，可稍后重试');
@@ -235,7 +367,7 @@ export const Actions = {
         STATE.loadIntentId = loadIntentSeq;
         STATE.loadIntent = null;
         EntryWrites.abandonLoad();
-        pendingEntryWrite = null;
+        pendingWrites.delete(book);
         if (STATE.currentBookName === book) {
             STATE.currentBookName = null;
             STATE.entries = [];
@@ -515,14 +647,13 @@ export const Actions = {
         const entry = target.entries.find(e => e.uid === uid);
         if (!entry) return false;
 
-        // 改前快照必须在动手之前拍：否则 diff 算不出这次到底改了什么
-        const startsRound = !pendingEntryWrite || pendingEntryWrite.book !== target.book;
-        const beforeSnapshot = startsRound ? structuredClone(target.entries) : null;
+        // 基线必须在动手之前拍：第一次编辑时记下「改前的样子」，
+        // 之后同一本书的编辑沿用它，失败过的值不会被当成已保存的基线
+        const record = this.beginEntryRound(target);
 
         updater(entry);
-        if (startsRound) {
-            pendingEntryWrite = { book: target.book, before: beforeSnapshot, entries: target.entries };
-        }
+        record.revision += 1;
+        record.entries = target.entries;
         UI.updateCardStatus && UI.updateCardStatus(uid);
         UI.renderGlobalStats();
 
@@ -568,7 +699,7 @@ export const Actions = {
             return null;
         }
         try {
-            await this.flushPendingSave();
+            await this.flushPendingSave({ waitForInflight: true });
         } catch {
             this.rejectEntryWrite(origin);
             toastr.error('条目尚未保存，操作已取消');
@@ -604,12 +735,25 @@ export const Actions = {
         if (!confirm("确定要删除此条目吗？")) return false;
         const target = await this.settleBeforeStructureChange('delete-entry');
         if (!target) return false;
-        const written = await withWorldbookWriteLock(() => {
-            if (!EntryWrites.stillOwned(target)) return false;
-            return API.deleteEntries(target.book, [uid]);
+        // 动手前记下这一条的身份：uid 可能在这期间被别的页面重新分配
+        const entry = target.entries.find(e => e.uid === uid);
+        if (!entry) return false;
+        const expected = entryIdentity(entry);
+        const result = await withWorldbookWriteLock(() => {
+            if (!EntryWrites.stillOwned(target)) return { ok: false, reason: 'stale-list' };
+            return API.deleteEntries(target.book, [{ uid, identity: expected }]);
         });
-        if (written !== false && EntryWrites.stillOwned(target)) await this.loadBook(target.book);
-        return written !== false;
+        if (EntryWrites.stillOwned(target)) await this.loadBook(target.book);
+        if (!result || result.ok === false) {
+            toastr.error('删除未执行：世界书已变化，请刷新后重试');
+            return false;
+        }
+        if (result.stale?.length) {
+            toastr.warning('这个条目的 uid 已被重新分配，删除未执行，请刷新后重试');
+            logger.warn('删除被拒：条目身份已变化', { book: target.book, uid });
+            return false;
+        }
+        return true;
     },
 
     async duplicateEntry(uid) {
@@ -617,19 +761,22 @@ export const Actions = {
         if (!target) return false;
         const original = target.entries.find(e => e.uid === uid);
         if (!original) return false;
+        const expected = entryIdentity(original);
 
-        const copy = structuredClone(original);
-        copy.comment = `${original.comment || '条目'} (副本)`;
-
-        const written = await withWorldbookWriteLock(() => {
-            if (!EntryWrites.stillOwned(target)) return false;
-            return API.createEntry(target.book, [copy]);
+        const result = await withWorldbookWriteLock(() => {
+            if (!EntryWrites.stillOwned(target)) return { ok: false, reason: 'stale-list' };
+            return API.copyEntry(target.book, uid, expected);
         });
-        if (written !== false && EntryWrites.stillOwned(target)) {
-            await this.loadBook(target.book);
-            toastr.success("已复制条目");
+        if (EntryWrites.stillOwned(target)) await this.loadBook(target.book);
+        if (!result || result.ok === false) {
+            if (result?.reason === 'deleted') toastr.warning('这个条目已在别处被删除，复制未执行');
+            else if (result?.reason === 'stale') toastr.warning('这个条目已被修改或 uid 被重新分配，复制未执行，请刷新后重试');
+            else toastr.error('复制未执行：世界书已变化');
+            logger.warn('复制被拒', { book: target.book, uid, reason: result?.reason });
+            return false;
         }
-        return written !== false;
+        toastr.success("已复制条目");
+        return true;
     },
 
     /**
@@ -656,9 +803,9 @@ export const Actions = {
         const before = structuredClone(target.entries);
         this.sortEntries(target.entries);
         UI.renderList();
-        const saved = await this.commitEntries(target, before, 'sort-by-priority');
-        if (saved) toastr.success(`已重新按上下文逻辑重排`);
-        return saved;
+        const outcome = await this.commitEntries(target, before, 'sort-by-priority');
+        await this.reportWriteOutcome(outcome, { success: '已重新按上下文逻辑重排', none: '排序没有变化' });
+        return outcome.status === 'ok' || outcome.status === 'none';
     },
 
     /**
@@ -684,8 +831,10 @@ export const Actions = {
         }
         this.sortEntries(target.entries);
         UI.renderList();
-        if (!changed) return true;
-        return this.commitEntries(target, before, 'sort-modal-save');
+        if (!changed) return { ok: true, status: 'none', changed: 0, changedUids: [], conflicts: [], book: target.book };
+        const outcome = await this.commitEntries(target, before, 'sort-modal-save');
+        await this.reportWriteOutcome(outcome, { success: '排序已保存', none: '排序没有变化' });
+        return outcome;
     },
 
     async batchSetExcludeRecursion(uids, value = true, token = null) {
@@ -702,12 +851,13 @@ export const Actions = {
                 modified = true;
             }
         });
-        if (!modified) return false;
-        const saved = await this.commitEntries(target, before, 'batch-exclude-recursion');
-        if (!saved) throw new Error('这份列表已不是当前世界书的，未写入');
+        if (!modified) return { ok: true, status: 'none', changed: 0, changedUids: [], conflicts: [], book: target.book };
+        const outcome = await this.commitEntries(target, before, 'batch-exclude-recursion');
+        await this.reportWriteOutcome(outcome, { success: '已批量更新', none: '这些条目已经是目标状态' });
+        if (outcome.status === 'rejected') throw new Error('这份列表已不是当前世界书的，未写入');
         UI.renderGlobalStats();
         uids.forEach(uid => UI.updateCardStatus(uid));
-        return true;
+        return outcome;
     },
     
     applyTheme(theme = resolveKelaodeTheme()) {
@@ -823,7 +973,12 @@ export const Actions = {
         const [item] = entries.splice(fromIndex, 1);
         entries.splice(toIndex, 0, item);
         UI.renderList();
-        return this.commitEntries(target, before, 'drag-reorder');
+        const outcome = await this.commitEntries(target, before, 'drag-reorder');
+        if (outcome.status === 'partial' || outcome.status === 'conflict' || outcome.status === 'failed') {
+            await this.reportWriteOutcome(outcome);
+            return false;
+        }
+        return true;
     },
 
     async updateMeta(bookName, updater) {
@@ -936,13 +1091,13 @@ export const Actions = {
                 const { confirmed, updateRegex } = await confirmBookUpdate(
                     name, file.name, Object.hasOwn(content.extensions || {}, BUNDLE_KEY));
                 if (!confirmed) return;
-                await this.flushPendingSave();
+                await this.flushPendingSave({ waitForInflight: true });
                 await updateBook(name, existing => {
                     const updated = { ...existing, entries: content.entries };
                     return updateRegex ? writeBundle(updated, readBundle(content)) : updated;
                 });
             } else {
-                await this.flushPendingSave();
+                await this.flushPendingSave({ waitForInflight: true });
                 // 新书导入和条目写入排在同一条队列上，避免并发读改写互相覆盖
                 await withWorldbookWriteLock(() => saveBookChecked(name, content));
                 await getContext().updateWorldInfoList();
@@ -959,8 +1114,9 @@ export const Actions = {
     async actionExport(includeRegex = false) {
         if (!STATE.currentBookName) return toastr.warning("请先选择一本世界书");
         try {
-            await this.flushPendingSave();
-            const exportData = structuredClone(await getContext().loadWorldInfo(STATE.currentBookName));
+            await this.flushPendingSave({ waitForInflight: true });
+            // 导出用权威读取：刚确认完落盘，要导出的就是磁盘上的那一份
+            const exportData = structuredClone(await readBookFromDisk(STATE.currentBookName));
             if (!exportData) throw new Error('世界书不存在');
             if (!includeRegex && exportData.extensions) delete exportData.extensions[BUNDLE_KEY];
             const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
@@ -1054,7 +1210,7 @@ export const Actions = {
         bookOperation = 'delete';
         try {
             try {
-                await this.flushPendingSave();
+                await this.flushPendingSave({ waitForInflight: true });
             } catch {
                 toastr.error('条目尚未保存，删除已取消');
                 return;
@@ -1092,7 +1248,7 @@ export const Actions = {
         bookOperation = 'rename';
         try {
             try {
-                await this.flushPendingSave();
+                await this.flushPendingSave({ waitForInflight: true });
             } catch {
                 toastr.error('条目尚未保存，重命名已取消');
                 return;

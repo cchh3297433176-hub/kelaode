@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
@@ -66,7 +66,7 @@ test('跨页面：另一页改过的字段和新增条目都保住，只写自�
     const after = [{ ...E(1, 'A1-edit') }, E(2, 'A2')];
 
     const result = await api.saveEntryDiff('A', before, after);
-    assert.equal(JSON.stringify(result), JSON.stringify({ ok: true, changed: 1, conflicts: [] }));
+    assert.equal(JSON.stringify(result), JSON.stringify({ ok: true, changed: 1, changedUids: [1], conflicts: [] }));
     assert.equal(disk.A.entries['1'].comment, 'A1-edit');
     assert.equal(disk.A.entries['2'].comment, 'A2-page2', '另一页面的修改不被抹掉');
     assert.ok(disk.A.entries['3'], '另一页面新增的条目不被抹掉');
@@ -110,7 +110,9 @@ test('删除条目只按 uid 删，另一页面新增的条目不受影响', asy
     const { api, disk } = makeApi({ A: { entries: { 1: E(1, 'A1'), 2: E(2, 'A2') } } });
     disk.A.entries['3'] = E(3, 'A3-page2');
 
-    assert.equal(await api.deleteEntries('A', [2]), true);
+    const removal = await api.deleteEntries('A', [2]);
+    assert.equal(removal.ok, true);
+    assert.equal(removal.removed, 1);
     assert.equal(Object.keys(disk.A.entries).sort().join(','), '1,3');
 });
 

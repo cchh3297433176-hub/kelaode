@@ -2001,14 +2001,19 @@ export const UI = {
         overlay.querySelector('#wb-sort-close').onclick = disposeModal;
         overlay.querySelector('#wb-sort-cancel').onclick = disposeModal;
         overlay.querySelector('#wb-sort-save').onclick = async () => {
-            const saved = await Actions.saveEntryOrder(writeToken, orderMap);
-            if (saved) {
-                disposeModal();
-                toastr.success('排序已保存');
+            const outcome = await Actions.saveEntryOrder(writeToken, orderMap);
+            if (!outcome) {
+                // 凭据失效：弹窗留着，用户可以关掉重新打开
+                toastr.warning('这本世界书已经切换或更新，排序未保存');
                 return;
             }
-            // 凭据失效：弹窗留着，用户可以关掉重新打开
-            toastr.warning('这本世界书已经切换或更新，排序未保存');
+            if (outcome.status === 'failed' || outcome.status === 'rejected') {
+                if (outcome.status === 'failed') toastr.error('排序保存失败，弹窗保留，可重试');
+                else toastr.warning('这本世界书已经切换或更新，排序未保存');
+                return;
+            }
+            // 落盘结果（全成 / 部分 / 冲突 / 无变化）已由 Actions 提示并重载，这里只收尾
+            disposeModal();
         };
     },
 
@@ -2621,8 +2626,10 @@ export const UI = {
         fixAllBtn.onclick = async () => {
             if (!confirm(`确定要将 ${badEntries.length} 个条目的「不可递归」设为 True 吗？`)) return;
             try {
-                await Actions.batchSetExcludeRecursion(badEntries.map(e => e.uid), true, writeToken);
-                toastr.success('已批量更新');
+                const outcome = await Actions.batchSetExcludeRecursion(badEntries.map(e => e.uid), true, writeToken);
+                // 全部/部分/冲突/没有变化都由 Actions 按真实落盘结果提示并重载，
+                // 这里只负责收尾界面；失败时保留弹窗让用户重试
+                if (outcome?.status === 'failed') return;
                 overlay.remove();
                 this.renderGlobalStats();
                 badEntries.forEach(e => this.updateCardStatus(e.uid));

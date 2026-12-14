@@ -226,7 +226,7 @@ test('排序弹窗：取消不污染数据，确认只写这一本（R4 复审�
 
     const orders = new Map([[0, 2], [1, 1]]);
     const saved = await h.Actions.saveEntryOrder(token, orders);
-    assert.equal(saved, true);
+    assert.equal(saved.status, 'ok');
     assert.deepEqual(
         h.diskEntries('A').sort((a, b) => a.uid - b.uid).map(e => e.order),
         [2, 1],

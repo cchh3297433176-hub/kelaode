@@ -39,6 +39,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
     const saves = [];
     const creates = [];
     const deletes = [];
+    const copies = [];
     const diffs = [];
     const loads = [];
     const tokenBegins = [];
@@ -50,8 +51,18 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
     // 读取默认自动读回；需要挂起时序的用例把它设成 false
     const harness = { autoLoad };
     let saveShouldFail = false;
+    let nextDiff = null;
 
     const clone = value => JSON.parse(JSON.stringify(value));
+    // 与 api.js 的 entryIdentity 同口径（键序无关）
+    const identityOf = item => {
+        const stable = value => {
+            if (value === null || typeof value !== 'object') return JSON.stringify(value);
+            if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+            return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
+        };
+        return stable({ key: item?.key ?? [], comment: item?.comment ?? '', content: item?.content ?? '' });
+    };
     const diskEntries = name => (disk.has(name) ? clone(disk.get(name)) : null);
     const storeEntries = (name, entries) => disk.set(name, clone(entries));
 
@@ -90,6 +101,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
             },
             saveEntryDiff: async (name, before, after) => {
                 diffs.push({ name, before: clone(before || []), after: clone(after || []) });
+                if (nextDiff) { const stub = nextDiff; nextDiff = null; return stub; }
                 if (saveDelayMs) await tick(saveDelayMs);
                 if (saveShouldFail) throw new Error('disk full');
                 const current = diskEntries(name);
@@ -122,12 +134,33 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
                 storeEntries(name, [...clone(newEntries), ...current]);
                 return true;
             },
-            deleteEntries: async (name, uids) => {
+            deleteEntries: async (name, targets) => {
+                const uids = (targets || []).map(item => Number(typeof item === 'object' && item !== null ? item.uid : item));
                 deletes.push({ name, uids: [...uids] });
                 const current = diskEntries(name);
-                if (!current) return false;
-                storeEntries(name, current.filter(item => !uids.includes(Number(item.uid))));
-                return true;
+                if (!current) return { ok: false, removed: 0, missing: [], stale: [] };
+                const stale = [];
+                const remaining = current.filter(item => {
+                    if (!uids.includes(Number(item.uid))) return true;
+                    const target = (targets || []).find(entry => Number(entry?.uid ?? entry) === Number(item.uid));
+                    const expected = typeof target === 'object' && target !== null ? target.identity : null;
+                    if (expected && identityOf(item) !== expected) { stale.push(Number(item.uid)); return true; }
+                    return false;
+                });
+                storeEntries(name, remaining);
+                return { ok: true, removed: uids.length - stale.length, missing: [], stale };
+            },
+            copyEntry: async (name, uid, identity) => {
+                copies.push({ name, uid, identity });
+                const current = diskEntries(name);
+                if (!current) return { ok: false, reason: 'book-missing' };
+                const source = current.find(item => Number(item.uid) === Number(uid));
+                if (!source) return { ok: false, reason: 'deleted' };
+                if (identity && identityOf(source) !== identity) return { ok: false, reason: 'stale' };
+                const maxUid = current.reduce((max, item) => Math.max(max, Number(item.uid) || 0), -1);
+                const copy = { ...clone(source), uid: maxUid + 1, comment: `${source.comment || '条目'} (副本)` };
+                storeEntries(name, [...clone(current), copy]);
+                return { ok: true, added: copy };
             },
             getAllBookNames: async () => [...disk.keys()],
             getCharBindings: async () => ({ primary: null, additional: [] }),
@@ -172,6 +205,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
         },
         logger: { info() {}, warn() {}, error() {} },
         EntryWrites,
+        entryIdentity: identityOf,
         TokenStats: {
             beginLoad: (identity, options) => {
                 tokenState.current = { identity, options };
@@ -219,6 +253,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
         saves,
         creates,
         deletes,
+        copies,
         diffs,
         loads,
         tokenBegins,
@@ -234,6 +269,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
         },
         diskEntries,
         failSaves(value = true) { saveShouldFail = value; },
+        stubNextDiff(result) { nextDiff = result; },
     });
 }
 

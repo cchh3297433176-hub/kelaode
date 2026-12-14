@@ -4,7 +4,7 @@ import { worldInfoCache, world_names } from '../../../world-info.js';
 import { power_user } from '../../../power-user.js';
 import { SCRIPT_TYPES, getScriptsByType, saveScriptsByType, getCurrentPresetAPI, getCurrentPresetName } from '../../regex/engine.js';
 import { API } from './api.js';
-import { writeBookChecked } from './worldbook-io.js';
+import { readBookFromDisk, writeBookChecked } from './worldbook-io.js';
 import { STATE } from './state.js';
 import { regexWorldbookNames } from './worldbook-chat.js';
 import { OWNER_KEY, readBundle, writeBundle, normalizeRegex, parseRegexImport, isManaged, runtimeCopies, replaceManaged, createRegexId } from './worldbook-regex-core.js';
@@ -213,10 +213,14 @@ export async function saveBookChecked(name, data) {
 
 export function updateBook(name, update) {
     return queueWrite(async () => {
-        const book = await getContext().loadWorldInfo(name);
+        // 锁内权威读取：快照、随机组、配套正则都只改自己的扩展块，
+        // 不能拿这一页可能过期的缓存当整书基准，否则会把别的页面已落盘的条目改回去
+        const book = await readBookFromDisk(name);
         if (!book) throw new Error('世界书不存在');
-        await saveBookChecked(name, update(book));
+        const updated = update(book);
+        await saveBookChecked(name, updated);
         await synchronize().catch(report);
+        return updated;
     });
 }
 
@@ -334,7 +338,7 @@ async function moveExisting(name) {
         move.disabled = close.disabled = list.inert = true;
         try {
             await queueWrite(async () => {
-                let book = await getContext().loadWorldInfo(name);
+                let book = await readBookFromDisk(name);
                 if (!book) throw new Error('世界书不存在');
                 for (const { type, key, items } of groups) {
                     const chosen = items.filter(({ input }) => input.checked);
@@ -350,13 +354,20 @@ async function moveExisting(name) {
                     };
                     getSource();
                     const added = chosen.map(({ snapshot }) => normalizeRegex({ ...JSON.parse(snapshot), id: createRegexId() }));
+                    const addedIds = new Set(added.map(item => item.id));
                     const updated = writeBundle(book, [...readBundle(book), ...added]);
                     await saveBookChecked(name, updated);
                     try {
                         const remaining = getSource().filter(rule => !ids.has(rule.id) && !isManaged(rule));
                         await saveScriptsByType(remaining, type);
                     } catch (error) {
-                        await saveBookChecked(name, book);
+                        // 补偿只撤销这次加进去的那几条：重新权威读取，再按 id 过滤，
+                        // 不写回开头那份旧快照，免得连同期别人的改动一起盖掉
+                        const fresh = await readBookFromDisk(name).catch(() => null);
+                        if (fresh) {
+                            const bundle = readBundle(fresh).filter(rule => !addedIds.has(rule.id));
+                            await saveBookChecked(name, writeBundle(fresh, bundle));
+                        }
                         throw error;
                     }
                     book = updated;

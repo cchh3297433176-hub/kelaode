@@ -16,7 +16,7 @@
 条目写入不改用整表覆盖，也不经过宿主那条全局防抖。一次落盘分三步，全部在 `worldbook-io.js` 里：
 
 1. **权威读取**：`readBookFromDisk(name)` 直接 `POST /api/worldinfo/get`（`cache: 'no-cache'`），读服务器上的文件，不吃 `loadWorldInfo` 的客户端缓存；读到后顺手把宿主缓存对齐。另一页面已经保存过的内容在这里一定看得到。
-2. **三方字段合并**：`API.saveEntryDiff(name, before, after)` 用「加载时看到的」「磁盘当前的」「面板里的」三份内容按字段比：只有自己改过、磁盘没动过的字段才写；两边都改过的保留磁盘版本并计入 `conflicts`；磁盘上已经没有的条目计入 `deleted` 冲突，不复活。
+2. **三方字段合并 + 身份核对**：`API.saveEntryDiff(name, before, after)` 用「加载时看到的」「磁盘当前的」「面板里的」三份内容按字段比：只有自己改过、磁盘没动过的字段才写；两边都改过的保留磁盘版本并计入 `conflicts`；磁盘上已经没有的条目计入 `deleted` 冲突，不复活。条目身份由 `entryIdentity()`（正文 + 关键词 + 名称）判定：身份对不上还去改开关字段（`disable`、`constant`、`excludeRecursion` 等）的，直接拒掉那一格并标 `staleIdentity`，避免 uid 被重新分配后把别人的条目关掉；`order`、`depth` 这类字段照常合并，正常编辑不会被挡住。
 3. **受检写入**：`writeBookChecked(name, data)` 直接 `POST /api/worldinfo/edit`，等原生接口真的返回、检查状态码、对齐缓存、发 `WORLDINFO_UPDATED`（带「自己写的」标记，面板不必再整本重载），最后回读核对——磁盘内容和写进去的不一致就抛错，不当成保存成功。
 
 这样处理后：
@@ -26,7 +26,31 @@
 - 已被删掉的书不会被空书兜底重建（`saveBookEntries` 默认 `allowCreate: false`）；
 - 宿主全局防抖不再参与：A 的保存不会被随后 B 的保存顶掉，4xx/5xx 也不会被当成成功。
 
-插件自己的世界书写入都排在 `worldbook-regex.js` 的 `queueWrite` 串行队列上，不会和自己打架；导入、正则联动、快照、随机组走同一个 `saveBookChecked`，也就是同一条受检出口。
+插件自己的世界书写入都排在 `worldbook-regex.js` 的 `queueWrite` 串行队列上，不会和自己打架。快照、随机组、配套正则、迁移与导入更新都走 `updateBook()` / `saveBookChecked`：**锁内权威读取**之后只改自己那块扩展数据，不用这一页的旧缓存当整书基准。
+
+## 待写状态：按书记录，失败不摘除
+
+防抖里的编辑不再是一个全局变量，而是 `pendingWrites` 里按书各一条记录：`{ book, before, entries, status, revision }`。
+
+- `before` 是这一轮**首次编辑前**的基线，之后同一本书的编辑只更新 `entries` 和 `revision`，不会把「已经含未保存值」的列表当成新基线；
+- 同一时刻只跑一轮写入；在途期间的新编辑留在同一条记录里，写完后发现 `revision` 变了就补一轮（`schedulePendingRetry`），不会留到下次换书；
+- 写入失败时记录标记 `failed` 并保留，`hasPendingSave()` 仍为真，后续编辑与重试仍从首次基线算起——首笔失败的那笔不会因为后面保存成功而被当成已经写进去；
+- 只有「确认落盘且这条记录的内容就是刚写出去的」才删除记录；`pendingSaveState()` 暴露每本书的状态供排查。
+
+## 写入结果：区分全成、部分、冲突、失败、未写入
+
+`Actions.commitEntries()` 返回 `{ ok, status, changed, changedUids, conflicts }`，`status` 为 `ok`（全成）/ `partial`（部分成功）/ `conflict`（有冲突但没写进去）/ `none`（没有变化）/ `failed`（请求失败）/ `rejected`（凭据失效）。
+
+`Actions.reportWriteOutcome()` 按真实落盘结果提示：部分成功说「N 项已保存、M 项已有外部修改」，并**按磁盘重载面板**；排序弹窗、页头重排、拖拽重排、批量「一键启用不可递归」都走这一条，不再无条件提示成功。界面显示以落盘后的权威读取为准。
+
+## 条目身份：uid 会变，身份不会
+
+`API.entryIdentity(entry)` 用正文、关键词、名称算一个与键序无关的指纹：
+
+- **删除**：`deleteEntries` 支持 `{ uid, identity }`，身份对不上就跳过并报 `stale`，不按 uid 删掉现在那一条；书里已经没有的报 `missing`。
+- **复制**：`copyEntry(name, uid, identity)` 在锁内核对来源身份，身份不符返回 `stale`、来源没了返回 `deleted`，不会把过期正文复制成新条目。
+- **开关**：见上面的三方合并门禁。
+- 原生编辑器或其他插件重新分配 uid 后，旧列表的破坏性操作一律被拒；普通文本/顺序编辑仍按字段合并，不误伤。
 
 ## 增删复制：先抓凭据，再等保存，切书就取消
 
@@ -56,9 +80,9 @@
 | 分组排序弹窗「保存」 | `Actions.saveEntryOrder(token, orders)` | 打开弹窗时的书 | 打开时 `capture()`，保存时 `stillOwned(token)` | 拖动只改弹窗私有副本，确认时才应用一次 |
 | 列表拖拽重排 | `Actions.reorderEntry` | 取凭据时登记的书 | 取凭据 + 落盘前复核 | 字段合并 |
 | 新建条目 | `Actions.addNewEntry` | 动手前抓的凭据 | flush 后复核；写盘前队列里再核 `stillOwned` | `API.createEntry`（uid 取磁盘最大 +1），仅在仍持有写权时重读 |
-| 删除条目 | `Actions.deleteEntry(uid)` | 同上 | 同上 | `API.deleteEntries` 按磁盘基准删除，同样条件重载 |
-| 复制条目 | `Actions.duplicateEntry(uid)` | 同上 | 同上 | `API.createEntry`（uid 取磁盘最大 +1），同样条件重载 |
-| 批量「一键启用不可递归」 | `Actions.batchSetExcludeRecursion(uids, true, token)` | 打开警告弹窗时的书 | 打开时 `capture()`，提交时 `stillOwned(token)` | 字段合并 |
+| 删除条目 | `Actions.deleteEntry(uid)` | 同上 | 同上 + 条目身份核对 | `API.deleteEntries` 带身份删除，身份不符拒写并提示 |
+| 复制条目 | `Actions.duplicateEntry(uid)` | 同上 | 同上 + 条目身份核对 | `API.copyEntry`（uid 取磁盘最大 +1），来源过期拒写 |
+| 批量「一键启用不可递归」 | `Actions.batchSetExcludeRecursion(uids, true, token)` | 打开警告弹窗时的书 | 打开时 `capture()`，提交时 `stillOwned(token)` | 字段合并；按 `ok/partial/conflict` 结果提示并重载 |
 
 失败表现统一为：不落盘、不排队保存，弹出「世界书正在加载，完成后再操作」或「这份列表已不是当前世界书的，未写入磁盘」，并在插件日志里记一条带 `origin` 的 warn。卡片输入框的拒绝是静默的，避免打字时反复弹提示。防抖保存失败时保留改前快照与待写列表，可以再次 `flushPendingSave()` 重试，不会静默丢编辑。
 
@@ -70,10 +94,11 @@
 | 编辑页菜单「删除世界书」 | `Actions.actionDelete` | 同上 | 同上 | `API.deleteWorldbook` |
 | 管理页直接删书 | `Actions.deleteBookDirectly(book)` | 列表项上的书名 | `markBookDeleted()` 撤销挂起加载与写权 | `API.deleteWorldbook` |
 | 换角色 / 群 / 聊天 | `Actions.handleContextSwitch` | 当前书 | `contextEpoch` 递增，撤销旧写权与统计，再按新身份重读 | 不直接写；编辑需重新验证后才启用 |
-| 导入新书 / 更新已有书 | `Actions.actionHandleImport` | 用户选定的书名 | 先 flush；确认框 | `saveBookChecked` / `updateBook` |
-| 条目快照保存与恢复 | `worldbook-snapshots.js` | 打开面板时的书名 | `updateBook` 内按磁盘内容读改写 | `saveBookChecked` |
-| 随机组保存 | `worldbook-random.js` | 打开弹窗时的书名 | 同上 | `saveBookChecked` |
+| 导入新书 / 更新已有书 | `Actions.actionHandleImport` | 用户选定的书名 | 先 flush；确认框 | `saveBookChecked` / `updateBook`（锁内权威读） |
+| 条目快照保存与恢复 | `worldbook-snapshots.js` | 对话打开时的书名 | `updateBook` 锁内权威读取，只改自己的扩展块 | `saveBookChecked` |
+| 随机组保存 | `worldbook-random.js` | 打开弹窗时的书名 | 同上（组成员变化会拒绝并要求重开） | `saveBookChecked` |
 | 配套正则编辑/联动 | `worldbook-regex.js` | 显式书名 | 同上 | `saveBookChecked` |
+| 正则迁移 + 失败补偿 | `worldbook-regex.js` `moveExisting` | 显式书名 | 锁内权威读；补偿只按本次新增的 id 撤销 | `saveBookChecked` |
 
 这些链路按书名直写，不经过 `STATE.entries`，因此不会把 A 的内容写进 B；它们和条目写入共用 `queueWrite` 串行队列，避免同一条链上的读改写互相覆盖。
 
@@ -85,15 +110,16 @@
 
 ## 测试与未验边界
 
-合成回归（`node --experimental-vm-modules` 逐个文件跑，共 133 项通过）：
+合成回归（`node --experimental-vm-modules` 逐个文件跑，共 141 项通过）：
 
 - `tests/worldbook-write-guard.test.mjs`（14 项，内存宿主 + 可挂起读取）：A/B 延迟加载下的重排、批量、拖拽、增删、复制拒绝；正文弹窗跨书提交被拒；改名等待保存后切书不改到另一本；删书后迟到读回不授权、不复活；防抖旧列表不覆盖新增/删除/外部更新；排序弹窗取消不污染；换聊天撤销写权；保存失败保留可重试；加载中切模型读回重建统计。
 - `tests/worldbook-io.test.mjs`（6 项）：权威读取绕开缓存、受检写入等响应并回读核对、非 2xx 抛错、回读不一致报错、`stableStringify` 与键序无关、删书后缓存摘除。
 - `tests/r6-write-chain.test.mjs`（7 项）：跨页面另一页改过的字段与新增条目都保住；两边同改一个字段报冲突并保留磁盘版本；别处已删报删除冲突且不复活；新增按磁盘最大 uid；删除不带走外部新增；整表保存以磁盘为基准合并；书没了不写。
 - `tests/r6-structure-capture.test.mjs`（5 项）：等待保存时切书 → 新建/删除/复制全部取消、编辑仍写回原书、B 完全不被碰；不切书时照常执行；保存失败时取消且待写快照保留。
+- `tests/r7-save-chain.test.mjs`（8 项）：首笔失败后继续编辑、重试一次写回两笔；失败期间基线不被替换；失败状态保留到确认落盘；排序/批量的 `partial`/`conflict` 结果与提示；uid 复用后开关字段被拒而普通字段照常合并；删除/复制按身份拒绝过期操作。
 - `tests/load-book-intent.test.mjs`（6 项）：ABA、慢 flush、关面板、换角色、过期列表、异步渲染被覆盖。
 - `tests/worldbook-tokens.test.mjs`（28 项）：正常排队不算不可用；单条超时不算不可用；三槽全悬挂报不可用且晚 settle 恢复；跨代次占满预算时通知当前代。
 
-本机 st-lab 原生回归（真实面板 + 原生接口 + 磁盘哈希回读，baseline / cloud 两种模式）：`st-lab/tools/dogg-p0-repro.mjs` 覆盖等待保存后切书、同页跨书快速切换、双页面并发、保存失败与连续操作、旧数据兼容。
+本机 st-lab 原生回归（真实面板 + 原生接口 + 磁盘哈希回读，baseline / cloud 两种模式）：`st-lab/tools/dogg-p0-repro.mjs` 的 `r7-1..r7-4` 覆盖首笔失败、快照/随机组/正则覆盖、uid 复用、排序与批量部分冲突；`r1..r5` 覆盖等待保存后切书、跨书快速保存、双页面并发、保存失败与连续操作、旧数据兼容；另有 390px 触屏编辑。
 
 未验：宿主机无 CAS 时的读写间隙竞态（见上一节，需要宿主事务支持）；真实第三方插件同书并写；双重正则与切卡撤销；移动端拖拽手势。
