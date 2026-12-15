@@ -12,6 +12,7 @@ import { openWorldbookSnapshots } from './worldbook-snapshots.js';
 import { wbIcon, resolveKelaodeTheme } from './worldbook-theme.js';
 import { TokenStats, TOKEN_PENDING_TEXT, TOKEN_ERROR_TEXT } from './worldbook-tokens.js';
 import { EntryWrites } from './worldbook-write-guard.js';
+import { contentPopupPatch, keyText } from './worldbook-popup.js';
 
 export const UI = {
     // 防抖辅助函数
@@ -1381,14 +1382,14 @@ export const UI = {
         const popup = document.createElement('div');
         popup.className = 'wb-content-popup';
 
-        let tempContent = entry.content || '';
-        let tempKeys = (entry.key || []).map(k => String(k).replace(/，/g, ',')).join(',');
+        // 打开时的快照：保存时只提交真正改过的字段，没动过的关键词数组原样保留
+        const original = { content: entry.content || '', keyText: keyText(entry.key) };
         const escapeHtml = (str) => (str || '').replace(/[&<>\"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#039;'}[m]));
 
         popup.innerHTML = `
             <div class="wb-popup-header"><span>${entry.comment || '未命名条目'}</span></div>
-            <input class="wb-popup-input-keys" placeholder="关键词 (英文逗号分隔)" value="${escapeHtml(tempKeys)}">
-            <textarea class="wb-popup-textarea" placeholder="在此编辑内容...">${escapeHtml(tempContent)}</textarea>
+            <input class="wb-popup-input-keys" placeholder="关键词 (英文逗号分隔)" value="${escapeHtml(original.keyText)}">
+            <textarea class="wb-popup-textarea" placeholder="在此编辑内容...">${escapeHtml(original.content)}</textarea>
             <div class="wb-popup-footer"><button class="wb-btn-black btn-cancel">取消</button><button class="wb-btn-black btn-save">保存</button></div>
         `;
         overlay.appendChild(popup);
@@ -1396,18 +1397,21 @@ export const UI = {
 
         const keysInput = popup.querySelector('.wb-popup-input-keys');
         const textarea = popup.querySelector('.wb-popup-textarea');
-        textarea.oninput = (e) => { tempContent = e.target.value; };
-        keysInput.oninput = (e) => { tempKeys = e.target.value; };
 
         const close = () => overlay.remove();
         popup.querySelector('.btn-cancel').onclick = close;
         popup.querySelector('.btn-save').onclick = () => {
-            // 正文和关键词一次写入，凭据在提交时统一复核；失效就保持弹窗打开、草稿还在
-            const finalKeys = tempKeys.replace(/，/g, ',').split(',').map(s => s.trim()).filter(Boolean);
-            const applied = Actions.applyEntryDraft(writeToken, entry.uid, {
-                content: tempContent,
-                key: finalKeys,
+            // 只提交打开之后真的改过的字段：没动过 / 改回原样的关键词不解析、不写回
+            const patch = contentPopupPatch(original, {
+                content: textarea.value,
+                keyText: keysInput.value,
             });
+            if (!Object.keys(patch).length) {
+                close();
+                return;
+            }
+            // 凭据在提交时统一复核；失效就保持弹窗打开、草稿还在
+            const applied = Actions.applyEntryDraft(writeToken, entry.uid, patch);
             if (!applied) {
                 toastr.warning('这本世界书已经切换或更新，草稿还在，关闭后重新打开再保存');
                 return;
@@ -3434,6 +3438,8 @@ export const UI = {
                 const disabled = !!patch.disable;
                 input.checked = !disabled;
                 card.classList.toggle('disabled', disabled);
+                // 和用户手点开关时一样：只显示启用的筛选下，被关掉的卡片立即隐藏
+                if (STATE.showOnlyEnabled && disabled) card.classList.add('hidden');
                 applied.disable = disabled;
             }
         }

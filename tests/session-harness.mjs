@@ -1,7 +1,7 @@
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { EntryWrites } from '../worldbook-write-guard.js';
-import { SessionStore, entriesFromBookData, normField } from '../worldbook-session.js';
+import { PANEL_FIELDS, SessionStore, entriesFromBookData, normField } from '../worldbook-session.js';
 import { applySessionWrites, buildSessionPatch, verifySessionPatch } from '../worldbook-session-writer.js';
 
 // 会话引擎（默认路径）的集成 harness：
@@ -200,6 +200,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         SessionStore,
         entriesFromBookData,
         normField,
+        PANEL_FIELDS,
         buildSessionPatch: (data, batch, identity) => buildSessionPatch(data, batch, identity),
         applySessionWrites,
         verifySessionPatch,
@@ -329,6 +330,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
 
     Object.assign(h, {
         Actions: sandbox.__Actions,
+        EntryWrites: sandbox.EntryWrites,
         ui: sandbox.UI,
         state,
         context,

@@ -9,7 +9,7 @@ import { UI } from './ui.js';
 import { logger } from './logger.js';
 import { EntryWrites } from './worldbook-write-guard.js';
 import { acceptBookSnapshot, isSelfWrite, notifyBookUpdated, postBook, readBookFromDisk } from './worldbook-io.js';
-import { SessionStore, entriesFromBookData, normField } from './worldbook-session.js';
+import { PANEL_FIELDS, SessionStore, entriesFromBookData, normField } from './worldbook-session.js';
 import { applySessionWrites, buildSessionPatch, verifySessionPatch } from './worldbook-session-writer.js';
 import { TokenStats } from './worldbook-tokens.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
@@ -47,10 +47,6 @@ function activeEntriesFor(book) {
 
 // 失败按书退避：最多自动试这么多次，之后要等用户新输入或手动重试。
 const SAVE_MAX_AUTO_RETRIES = 5;
-
-// 已经确认落盘的字段里，可以安全同步到行内控件的那几个。
-// 正文与关键词只在弹窗里出现，弹窗自己保留打开时的快照，不参与自动同步。
-const SYNC_FIELDS = ['comment', 'order', 'depth', 'disable', 'constant', 'selective', 'position'];
 
 function cloneField(value) {
     return Array.isArray(value) ? value.slice() : value;
@@ -523,21 +519,29 @@ export const Actions = {
         if (session.book !== STATE.currentBookName || STATE.entriesBookName !== session.book) return 0;
         if (!STATE.entriesIntentId || !Array.isArray(STATE.entries) || !STATE.entries.length) return 0;
         if (typeof UI.applyEntryFields !== 'function') return 0;
-        let total = 0;
+        // 只处理这次观测里真的变过的那几条：单字段保存不再整表扫一遍
+        const pending = session.pendingPanelSync();
+        if (!pending.length) return 0;
+        const byUid = new Map();
         for (const entry of STATE.entries) {
-            if (!entry || !Number.isFinite(Number(entry.uid))) continue;
-            const uid = Number(entry.uid);
+            if (entry && Number.isFinite(Number(entry.uid))) byUid.set(Number(entry.uid), entry);
+        }
+        let total = 0;
+        for (const rawUid of pending) {
+            const uid = Number(rawUid);
+            const entry = byUid.get(uid);
+            if (!entry) { session.clearPanelSync(uid); continue; }
             const view = session.viewEntry(uid);
-            if (!view) continue;
+            if (!view) { session.clearPanelSync(uid); continue; }
             const patch = {};
-            for (const field of SYNC_FIELDS) {
+            for (const field of PANEL_FIELDS) {
                 if (session.hasIntent(uid, field)) continue;   // 本地草稿优先，不拿盘值盖掉
                 if (sameFieldValue(field, entry[field], view[field])) continue;
                 patch[field] = cloneField(view[field]);
             }
-            if (!Object.keys(patch).length) continue;
+            if (!Object.keys(patch).length) { session.clearPanelSync(uid); continue; }
             const applied = UI.applyEntryFields(uid, patch);
-            if (!applied) continue;
+            if (!applied) { session.keepPanelSync(uid); continue; }
             for (const [field, value] of Object.entries(applied)) {
                 entry[field] = cloneField(value);
                 total += 1;
@@ -548,6 +552,9 @@ export const Actions = {
                 && !Object.hasOwn(applied, 'selective')) {
                 entry.selective = cloneField(patch.selective);
             }
+            // 还在聚焦/正在输入的字段这一轮没换掉，留着下次再同步
+            if (Object.keys(patch).some(field => !Object.hasOwn(applied, field))) session.keepPanelSync(uid);
+            else session.clearPanelSync(uid);
         }
         return total;
     },
@@ -574,6 +581,8 @@ export const Actions = {
         });
         STATE.entries = entries;
         STATE.entriesBookName = session.book;
+        // 整表重绘后控件就是派生视图的一份拷贝，不需要再逐条补同步
+        session.clearAllPanelSync();
         if (EntryWrites.isLoading?.()) return;
         EntryWrites.finishLoad(session.book, entries);
         UI.renderList();
@@ -1159,6 +1168,11 @@ export const Actions = {
                         break;
                     }
                     observed = session.observe(rawData, token);
+                    if (observed) {
+                        // 有效直读一被接受，就在同一个同步段发布到宿主缓存。
+                        // 后面还有 await（核对、通知）：期间别的页面的更新不能被这份旧快照回填覆盖。
+                        acceptBookSnapshot(name, rawData);
+                    }
                 }
                 if (!provisional && !observed) {
                     // 连续被更晚的读抢先：交给更晚的那次加载，不覆盖它的授权
@@ -1171,7 +1185,6 @@ export const Actions = {
                     if (session.state === 'unverified') {
                         await this.reconcileSession(session, { disk: rawData, render: false });
                     }
-                    acceptBookSnapshot(name, rawData);
                 }
             } else {
                 loadedEntries = await API.loadBook(name);
@@ -1194,6 +1207,8 @@ export const Actions = {
                 : loadedEntries;
             STATE.entriesBookName = name;
             STATE.entriesIntentId = intent.id;
+            // 这份列表马上整表重绘，控件就等于派生视图，不需要再逐条补同步
+            if (useSessions && !provisional) this.sessionFor(name).clearAllPanelSync();
             STATE.entries.sort((a, b) => {
                 const scoreA = this.getEntrySortScore(a);
                 const scoreB = this.getEntrySortScore(b);

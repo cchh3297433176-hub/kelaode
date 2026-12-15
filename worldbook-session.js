@@ -27,6 +27,10 @@ const DEFAULT_FIELDS = {
     depth: 4,
 };
 
+// 面板行内控件能展示、也因此需要同步的字段。观测遍历用它判断「这一条有没有变」，
+// 只有真的变过的那几条才需要更新界面，避免每次保存再整表扫一遍。
+export const PANEL_FIELDS = ['comment', 'order', 'depth', 'disable', 'constant', 'selective', 'position'];
+
 // 归一化比较口径：缺省字段按同一套默认值解释，未知字段缺省为 null。
 export function normField(field, value) {
     if (value === undefined) {
@@ -156,6 +160,7 @@ export class BookSession {
         this.lastError = null;
         this.unverifiedReason = null;
         this.unverifiedBatch = null;    // 结果未知时冻结的原发送批次（不可变）
+        this.panelSync = new Set();     // 观测/确认变化后还需要同步到面板的那几条 uid
         this.orphanReason = null;
 
         this.seq = 0;                   // 意图序号，单调递增
@@ -198,7 +203,11 @@ export class BookSession {
     observe(data, token) {
         if (!this.acceptRead(token)) return false;
         const next = new Map();
-        for (const entry of entriesFromBookData(data)) next.set(entry.uid, entry);
+        for (const entry of entriesFromBookData(data)) {
+            next.set(entry.uid, entry);
+            const previous = this.observed.get(entry.uid);
+            if (!previous || this.panelEntryDiffers(previous, entry)) this.panelSync.add(entry.uid);
+        }
         this.observed = next;
         // 只留引用：调用方每次读都会拿到新的克隆，这里不复制整本，避免千条级会话按书存两份
         this.accepted = { data, readSeq: token.readSeq };
@@ -211,6 +220,36 @@ export class BookSession {
     /** 最近一次被接纳的权威快照（写后核对、兼容通知都以它为准）。 */
     lastAcceptedData() {
         return this.accepted ? this.accepted.data : null;
+    }
+
+    /** 这一次观测里，面板上可能和已接受值不一致的条目。同步完就清掉。 */
+    pendingPanelSync() {
+        return [...this.panelSync];
+    }
+
+    keepPanelSync(uid) {
+        this.panelSync.add(Number(uid));
+    }
+
+    clearPanelSync(uid) {
+        this.panelSync.delete(Number(uid));
+    }
+
+    /** 整表重绘之后，面板本来就等于派生视图，不需要再逐条同步。 */
+    clearAllPanelSync() {
+        this.panelSync.clear();
+    }
+
+    // 只比对会影响行内控件的字段；标量走 === 快路径，数组/对象才退到序列化比较
+    panelEntryDiffers(previous, next) {
+        for (const field of PANEL_FIELDS) {
+            const before = previous[field];
+            const after = next[field];
+            if (before === after) continue;
+            if (sameValue(normField(field, before), normField(field, after))) continue;
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -548,27 +587,37 @@ export class BookSession {
      */
     reconcileUnverified(diskData) {
         const pending = this.unverifiedBatch;
-        if (this.state !== 'unverified' || !pending) return { resolved: false, addedConflicts: 0 };
+        if (this.state !== 'unverified' || !pending) return { resolved: false, addedConflicts: 0, receipts: [] };
         const entries = diskData?.entries || {};
+        // 按冻结批次当时的回执结算，不重新遍历意图：那一批里已经是 conflict/reject/already
+        // 的字段，现在盘上是什么都不能再变成「写进去了」。
         const receipts = [];
-        for (const intent of pending.intents) {
-            const diskEntry = entries[String(intent.uid)];
-            if (!diskEntry) {
-                receipts.push({ uid: intent.uid, field: intent.field, kind: 'reject', reason: 'missing-target' });
+        const frozen = new Map((pending.intents || []).map(intent => [`${Number(intent.uid)}|${intent.field}`, intent]));
+        for (const receipt of pending.receipts || []) {
+            const intent = frozen.get(`${Number(receipt.uid)}|${receipt.field}`) || null;
+            // 没写过的回执（already/conflict/reject）原样保留当时证据，退出自动写队列
+            if (receipt.kind !== 'write') {
+                receipts.push({ ...receipt });
                 continue;
             }
-            const actual = normField(intent.field, diskEntry[intent.field]);
-            if (sameValue(actual, normField(intent.field, intent.value))) {
-                receipts.push({ uid: intent.uid, field: intent.field, kind: 'confirmed', value: intent.value });
-            } else if (sameValue(actual, normField(intent.field, intent.originValue))) {
-                receipts.push({ uid: intent.uid, field: intent.field, kind: 'not-written', value: intent.value });
+            const diskEntry = entries[String(receipt.uid)];
+            if (!diskEntry) {
+                receipts.push({ uid: receipt.uid, field: receipt.field, kind: 'reject', reason: 'missing-target' });
+                continue;
+            }
+            const sent = intent ? intent.value : receipt.value;
+            const actual = normField(receipt.field, diskEntry[receipt.field]);
+            if (sameValue(actual, normField(receipt.field, sent))) {
+                receipts.push({ uid: receipt.uid, field: receipt.field, kind: 'confirmed', value: sent });
+            } else if (intent && sameValue(actual, normField(receipt.field, intent.originValue))) {
+                receipts.push({ uid: receipt.uid, field: receipt.field, kind: 'not-written', value: sent });
             } else {
                 receipts.push({
-                    uid: intent.uid,
-                    field: intent.field,
+                    uid: receipt.uid,
+                    field: receipt.field,
                     kind: 'conflict',
-                    value: intent.value,
-                    diskValue: diskEntry[intent.field] ?? null,
+                    value: sent,
+                    diskValue: diskEntry[receipt.field] ?? null,
                 });
             }
         }
@@ -608,6 +657,7 @@ export class BookSession {
         this.confirmed.clear();
         this.observed.clear();
         this.accepted = null;
+        this.panelSync.clear();
         this.batch = null;
         this.unverifiedBatch = null;
         this.unverifiedReason = null;
