@@ -1382,14 +1382,16 @@ export const UI = {
         const popup = document.createElement('div');
         popup.className = 'wb-content-popup';
 
-        // 打开时的快照：保存时只提交真正改过的字段，没动过的关键词数组原样保留
+        // 打开时的原始数据：保存时只提交真正改过的字段，没动过的正文/关键词逐字节保留
         const original = { content: entry.content || '', keyText: keyText(entry.key) };
         const escapeHtml = (str) => (str || '').replace(/[&<>\"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#039;'}[m]));
 
+        // 控件先建成空的：HTML 解析会把 CRLF 归一成 LF，还会吃掉紧跟 <textarea> 的第一个换行，
+        // 拿原始字符串直接和控件值比就会把「没动过」误判成修改。
         popup.innerHTML = `
             <div class="wb-popup-header"><span>${entry.comment || '未命名条目'}</span></div>
-            <input class="wb-popup-input-keys" placeholder="关键词 (英文逗号分隔)" value="${escapeHtml(original.keyText)}">
-            <textarea class="wb-popup-textarea" placeholder="在此编辑内容...">${escapeHtml(original.content)}</textarea>
+            <input class="wb-popup-input-keys" placeholder="关键词 (英文逗号分隔)">
+            <textarea class="wb-popup-textarea" placeholder="在此编辑内容..."></textarea>
             <div class="wb-popup-footer"><button class="wb-btn-black btn-cancel">取消</button><button class="wb-btn-black btn-save">保存</button></div>
         `;
         overlay.appendChild(popup);
@@ -1397,12 +1399,16 @@ export const UI = {
 
         const keysInput = popup.querySelector('.wb-popup-input-keys');
         const textarea = popup.querySelector('.wb-popup-textarea');
+        // 比较起点 = 赋值之后控件里实际显示的值（浏览器可能已经做过换行归一化）
+        keysInput.value = original.keyText;
+        textarea.value = original.content;
+        const shown = { content: textarea.value, keyText: keysInput.value };
 
         const close = () => overlay.remove();
         popup.querySelector('.btn-cancel').onclick = close;
         popup.querySelector('.btn-save').onclick = () => {
             // 只提交打开之后真的改过的字段：没动过 / 改回原样的关键词不解析、不写回
-            const patch = contentPopupPatch(original, {
+            const patch = contentPopupPatch(shown, {
                 content: textarea.value,
                 keyText: keysInput.value,
             });

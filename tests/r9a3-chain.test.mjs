@@ -107,12 +107,23 @@ test('单字段保存不整表扫描', async () => {
     const original = session.viewEntry.bind(session);
     let calls = 0;
     session.viewEntry = (...args) => { calls += 1; return original(...args); };
+    // 列表迭代也计数：保存阶段不应该再整表遍历
+    const entries = h.state.entries;
+    let iterations = 0;
+    Object.defineProperty(entries, Symbol.iterator, {
+        configurable: true,
+        value: function* () {
+            for (let i = 0; i < entries.length; i += 1) { iterations += 1; yield entries[i]; }
+        },
+    });
     a.updateEntry(40, e => { e.order = 42; });
     await a.flushPendingSave({ waitForInflight: true });
     session.viewEntry = original;
+    delete entries[Symbol.iterator];
     assert.equal(Number(h.byUid('A', 40).order), 42);
     assert.ok(calls < rows.length, `viewEntry 调用 ${calls} 次，条数 ${rows.length}`);
     assert.ok(calls <= 6, `viewEntry 调用 ${calls} 次`);
+    assert.equal(iterations, 0, `保存阶段遍历了 ${iterations} 条`);
 });
 
 // P1（弹窗）：只改正文时，带逗号的关键词数组原样保留

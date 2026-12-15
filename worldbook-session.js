@@ -484,7 +484,7 @@ export class BookSession {
         for (const receipt of receipts || []) {
             const uid = Number(receipt.uid);
             const current = this.getIntent(uid, receipt.field);
-            if (receipt.kind === 'confirmed' || receipt.kind === 'already') {
+            if (receipt.kind === 'confirmed') {
                 this.setOriginField(uid, receipt.field, receipt.value);
                 if (current && current.seq > batch.toSeq) {
                     // 发送之后又改过：保留更新的草稿，只把起点推进到已确认值
@@ -493,6 +493,14 @@ export class BookSession {
                 }
                 this.setConfirmed(uid, receipt.field, receipt.value, batch.toSeq);
                 if (current) this.deleteIntent(uid, receipt.field);
+                // 视图可能变了（意图撤掉、观测更新）：交给面板同步按需比对，没有变化就自动清掉
+                this.panelSync.add(uid);
+            } else if (receipt.kind === 'already') {
+                // already 只说明「写之前盘上恰好相等」，这一笔从来没写出去。
+                // 结清本批意图就够了，不能把这份旧值发布成 confirmed 去盖住之后更晚的观测；
+                // 发送之后又改过的输入保持它自己的真实起点，下一轮按最新盘值重新判定。
+                if (current && current.seq <= batch.toSeq) this.deleteIntent(uid, receipt.field);
+                this.panelSync.add(uid);
             } else if (receipt.kind === 'conflict') {
                 if (current && current.seq > batch.toSeq) {
                     // 更新的输入还没发出去：下一轮按磁盘新值重新判定，旧发送值不记草稿

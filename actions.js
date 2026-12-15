@@ -56,6 +56,24 @@ function sameFieldValue(field, a, b) {
     return JSON.stringify(normField(field, a)) === JSON.stringify(normField(field, b));
 }
 
+/**
+ * 面板列表生成时顺带建 uid 索引：保存阶段只按变化的 uid 查找，不再整表扫一遍。
+ * 索引跟着那一份数组走（对齐 list 引用），列表一换就自动失效，不按书名长期复用。
+ */
+function indexPanelEntries(entries) {
+    const byUid = new Map();
+    for (const entry of entries || []) {
+        if (entry && Number.isFinite(Number(entry.uid))) byUid.set(Number(entry.uid), entry);
+    }
+    STATE.entriesIndex = { list: entries, byUid };
+    return byUid;
+}
+
+function panelIndex() {
+    if (STATE.entriesIndex && STATE.entriesIndex.list === STATE.entries) return STATE.entriesIndex.byUid;
+    return indexPanelEntries(STATE.entries);
+}
+
 function sessionAutoFlushable(session) {
     if (session.state === 'unverified' || session.state === 'orphan') return false;
     if (!session.intentCount()) return false;
@@ -522,10 +540,7 @@ export const Actions = {
         // 只处理这次观测里真的变过的那几条：单字段保存不再整表扫一遍
         const pending = session.pendingPanelSync();
         if (!pending.length) return 0;
-        const byUid = new Map();
-        for (const entry of STATE.entries) {
-            if (entry && Number.isFinite(Number(entry.uid))) byUid.set(Number(entry.uid), entry);
-        }
+        const byUid = panelIndex();
         let total = 0;
         for (const rawUid of pending) {
             const uid = Number(rawUid);
@@ -581,6 +596,7 @@ export const Actions = {
         });
         STATE.entries = entries;
         STATE.entriesBookName = session.book;
+        indexPanelEntries(STATE.entries);
         // 整表重绘后控件就是派生视图的一份拷贝，不需要再逐条补同步
         session.clearAllPanelSync();
         if (EntryWrites.isLoading?.()) return;
@@ -925,6 +941,7 @@ export const Actions = {
         if (STATE.currentBookName === book) {
             STATE.currentBookName = null;
             STATE.entries = [];
+            indexPanelEntries(STATE.entries);
             STATE.entriesBookName = null;
             STATE.entriesIntentId = null;
             TokenStats.cancelLoad();
@@ -1081,6 +1098,7 @@ export const Actions = {
                 if (STATE.currentBookName && !STATE.allBookNames.includes(STATE.currentBookName)) {
                     STATE.currentBookName = null;
                     STATE.entries = [];
+                    indexPanelEntries(STATE.entries);
                     STATE.entriesBookName = null;
                     STATE.entriesIntentId = null;
                     EntryWrites.invalidate();
@@ -1207,6 +1225,7 @@ export const Actions = {
                 : loadedEntries;
             STATE.entriesBookName = name;
             STATE.entriesIntentId = intent.id;
+            indexPanelEntries(STATE.entries);
             // 这份列表马上整表重绘，控件就等于派生视图，不需要再逐条补同步
             if (useSessions && !provisional) this.sessionFor(name).clearAllPanelSync();
             STATE.entries.sort((a, b) => {
