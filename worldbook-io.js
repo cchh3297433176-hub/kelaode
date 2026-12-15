@@ -10,11 +10,28 @@ import { logger } from './logger.js';
 
 const IO_TIMEOUT = 15000;
 
-// 自己发起的写也会发 WORLDINFO_UPDATED；面板不需要为这一条再整本重载
-let selfWrite = null;
+// 自己发起的写也会发 WORLDINFO_UPDATED；面板不需要为这一条再整本重载。
+// 用集合而不是单个变量：两本书的确认写可能前后脚发通知，互不吞掉。
+const selfWrites = new Set();
 
 export function isSelfWrite(name) {
-    return !!selfWrite && !!name && selfWrite === name;
+    return !!name && selfWrites.has(name);
+}
+
+/**
+ * 写入成功后的兼容通知：参数保持原生格式 (name, data)，来源信息只做本模块内部标记。
+ * 调用方必须在写入锁之外调用，且一次写入只发一次，避免监听器重入写队列。
+ */
+export async function notifyBookUpdated(name, data) {
+    if (!name) return;
+    selfWrites.add(name);
+    try {
+        await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
+    } catch (error) {
+        logger.warn('世界书已保存，更新通知失败', { error: String(error?.message || error) });
+    } finally {
+        selfWrites.delete(name);
+    }
 }
 
 /**
@@ -98,14 +115,7 @@ export async function writeBookChecked(name, data, { verify = true } = {}) {
 
     acceptBookSnapshot(name, data);
 
-    selfWrite = name;
-    try {
-        await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
-    } catch (error) {
-        logger.warn('世界书已保存，更新通知失败', { error: String(error?.message || error) });
-    } finally {
-        selfWrite = null;
-    }
+    await notifyBookUpdated(name, data);
 
     if (verify) {
         const disk = await readBookFromDisk(name);

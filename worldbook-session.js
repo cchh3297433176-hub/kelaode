@@ -3,16 +3,18 @@
 //
 // 分层的目的是把「用户改了什么」和「磁盘是什么」彻底分开：
 //   observed  最近一次权威读到的内容（只用于展示与"是否已一致"判断）
-//   origin    编辑起点：用户开始改这条时看到的比较基准，外部刷新不得修改
+//   origin    编辑起点：本轮编辑开始时用户实际看到的最新已接受值
 //   intents   字段级意图，每条带单调递增的 seq
 //   confirmed 已确认写入但磁盘读取可能还滞后的字段值（视图派生的第二层）
-//   conflicts 冲突草稿，独立于列表与卡片，原条目被删也能取
+//   conflicts 冲突草稿，独立于会话与卡片（全库唯一 ID，不随书本回收消失）
 //
 // 不变量：
-//   1. origin 只由用户动作建立，外部刷新不写它；
-//   2. intents 只增不改，只在「回执 seq 匹配」或「用户显式丢弃」时删除；
-//   3. observed 只由带令牌的权威读替换，过期令牌一律丢弃；
-//   4. confirmed 是唯一能推进 origin 的依据。
+//   1. origin 只由用户动作建立；外部刷新不写它；
+//   2. 一轮编辑结清之后，下一轮编辑必须从用户此刻看到的最新已接受值重新建立起点，
+//      不沿用已经结清的历史起点（否则会把外部已完成的修改当成第三值，或静默覆盖它）；
+//   3. intents 只增不改，只在「回执 seq 匹配」或「用户显式丢弃」时删除；
+//   4. observed 只由带令牌的权威读替换，过期令牌一律丢弃；
+//   5. confirmed 是唯一能推进 origin 的依据。
 
 const DEFAULT_FIELDS = {
     content: '',
@@ -43,6 +45,10 @@ function cloneEntry(entry) {
     return entry ? { ...entry } : null;
 }
 
+function sameValue(a, b) {
+    return JSON.stringify(a) === JSON.stringify(b);
+}
+
 function uidOf(raw, fallbackKey) {
     const value = Number(raw?.uid);
     if (Number.isFinite(value)) return value;
@@ -51,24 +57,41 @@ function uidOf(raw, fallbackKey) {
 }
 
 /**
- * 冲突草稿箱：不挂在会话或卡片上，条目被删、书被换也还能取出来。
+ * 冲突草稿箱：不挂在会话或卡片上，条目被删、书被换、会话被回收也还能取出来。
+ * 标识是全库单调递增的，所以「按 ID 取草稿」不会取到别的书那一份。
+ * 超过软上限时不丢弃任何已有草稿，只标记一次溢出，由上层提示导出。
  */
 export class ConflictStore {
-    constructor({ max = 50 } = {}) {
+    constructor({ max = 200 } = {}) {
         this.items = [];
         this.seq = 0;
         this.max = max;
+        this.overflowed = false;
+        this.announced = false;
     }
 
     add(item) {
         const record = { id: ++this.seq, at: Date.now(), ...item };
         this.items.push(record);
-        if (this.items.length > this.max) this.items.shift();
+        if (this.items.length > this.max) this.overflowed = true;
         return record;
     }
 
-    list() {
-        return this.items.map(item => ({ ...item }));
+    /** 溢出的提示只给一次；草稿本身一条都不丢。 */
+    takeOverflowNotice() {
+        if (!this.overflowed || this.announced) return 0;
+        this.announced = true;
+        return this.items.length;
+    }
+
+    list(book = null) {
+        const source = book ? this.items.filter(item => item.book === book) : this.items;
+        return source.map(item => ({ ...item }));
+    }
+
+    countFor(book = null) {
+        if (!book) return this.items.length;
+        return this.items.reduce((total, item) => total + (item.book === book ? 1 : 0), 0);
     }
 
     take(id) {
@@ -77,8 +100,9 @@ export class ConflictStore {
         return this.items.splice(index, 1)[0];
     }
 
-    clear() {
-        this.items.length = 0;
+    clear(book = null) {
+        if (!book) { this.items.length = 0; return; }
+        this.items = this.items.filter(item => item.book !== book);
     }
 
     size() {
@@ -90,27 +114,32 @@ export class ConflictStore {
  * 一本书的会话。生命周期从第一次加载开始，到被回收（干净且过期）或标 orphan 为止。
  */
 export class BookSession {
-    constructor(book, { incarnation = 0 } = {}) {
+    constructor(book, { incarnation = 0, conflicts = null } = {}) {
         this.book = book;
         this.incarnation = incarnation;
         this.epoch = 1;
 
         this.observed = new Map();      // uid -> 条目（最近一次权威读）
-        this.origin = new Map();        // uid -> 条目（比较起点）
+        this.origin = new Map();        // uid -> 条目（本轮编辑起点）
         this.intents = new Map();       // uid -> Map<field, {seq, uid, field, value, originValue}>
         this.confirmed = new Map();     // uid -> Map<field, {value, seq}>
 
         this.state = 'clean';           // clean | dirty | inflight | failed | unverified | orphan
         this.lastError = null;
         this.unverifiedReason = null;
+        this.unverifiedBatch = null;    // 结果未知时冻结的原发送批次（不可变）
+        this.orphanReason = null;
 
         this.seq = 0;                   // 意图序号，单调递增
         this.readSeq = 0;               // 读序号
         this.writeGen = 0;              // 确认写入代次
         this.batch = null;
         this.batchSeq = 0;
+        this.failures = 0;              // 连续失败次数（退避用）
+        this.retryAt = 0;               // 自动补写的最早时刻
         this.lastTouchedAt = Date.now();
-        this.conflicts = new ConflictStore();
+        // 冲突草稿默认挂在会话上（独立模块测试），会话仓库会注入全库共享的那个
+        this.conflicts = conflicts || new ConflictStore();
     }
 
     // ---------- 观测 ----------
@@ -135,6 +164,7 @@ export class BookSession {
 
     /**
      * 接受一份权威读。返回是否真的采用（令牌过期/落后就丢弃，不碰面板也不碰宿主缓存）。
+     * 观测值可以变，编辑起点与草稿不因为刷新而改变。
      */
     observe(data, token) {
         if (!this.acceptRead(token)) return false;
@@ -156,13 +186,31 @@ export class BookSession {
         return true;
     }
 
+    /**
+     * 会话被回收后用面板里实际显示的那份列表重建观测。
+     * 这样「同一本书闲置到 TTL 之后第一次编辑」仍有正确起点，不会拿空观测去比磁盘。
+     */
+    seedObserved(entries) {
+        if (!Array.isArray(entries) || !entries.length) return false;
+        const next = new Map(this.observed);
+        for (const entry of entries) {
+            if (!entry || entry.uid === undefined || entry.uid === null) continue;
+            const uid = uidOf(entry, entry.uid);
+            next.set(uid, { ...entry, uid });
+        }
+        if (!next.size) return false;
+        this.observed = next;
+        this.lastTouchedAt = Date.now();
+        return true;
+    }
+
     // observed 已经追上已确认值之后，就不再需要 confirmed 这一层
     reconcileConfirmed() {
         for (const [uid, fields] of [...this.confirmed]) {
             const entry = this.observed.get(uid);
             if (!entry) { this.confirmed.delete(uid); continue; }
             for (const [field, record] of [...fields]) {
-                if (JSON.stringify(normField(field, entry[field])) === JSON.stringify(normField(field, record.value))) {
+                if (sameValue(normField(field, entry[field]), normField(field, record.value))) {
                     fields.delete(field);
                 }
             }
@@ -174,15 +222,39 @@ export class BookSession {
         return this.observed.get(Number(uid)) || null;
     }
 
+    /** 面板上这一条现在显示的样子：观测叠加已确认写入（磁盘读可能还滞后）。 */
+    viewEntry(uid) {
+        const key = Number(uid);
+        const entry = this.observed.get(key);
+        if (!entry) return null;
+        const next = { ...entry };
+        const confirmedFields = this.confirmed.get(key);
+        if (confirmedFields) {
+            for (const [field, record] of confirmedFields) next[field] = cloneValue(record.value);
+        }
+        return next;
+    }
+
+    viewValue(uid, field) {
+        const entry = this.viewEntry(uid);
+        if (entry && Object.hasOwn(entry, field)) return cloneValue(entry[field]);
+        return cloneValue(normField(field, undefined));
+    }
+
     // ---------- 编辑意图 ----------
 
-    ensureOrigin(uid) {
-        if (this.origin.has(uid)) return this.origin.get(uid);
-        const entry = this.observed.get(uid);
-        if (!entry) return null;
-        const created = cloneEntry(entry);
-        this.origin.set(uid, created);
-        return created;
+    /**
+     * 新一轮编辑的起点：只有这个 uid 没有未结意图时才重建，取用户此刻看到的
+     * 最新已接受值。同一轮里在途续写不重算，B 在途时输入的 C 仍以本轮起点比较。
+     */
+    prepareOrigin(uid) {
+        const key = Number(uid);
+        const pending = this.intents.get(key);
+        if (pending && pending.size) return this.origin.get(key) || null;
+        const view = this.viewEntry(key);
+        if (!view) return this.origin.get(key) || null;
+        this.origin.set(key, view);
+        return view;
     }
 
     originOf(uid) {
@@ -190,25 +262,31 @@ export class BookSession {
     }
 
     originValueFor(uid, field) {
-        const base = this.origin.get(uid) || this.observed.get(uid);
+        const base = this.origin.get(Number(uid));
         if (base && Object.hasOwn(base, field)) return cloneValue(base[field]);
-        return cloneValue(normField(field, undefined));
+        return this.viewValue(uid, field);
     }
 
     setOriginField(uid, field, value) {
-        const base = this.origin.get(uid) || this.ensureOrigin(uid);
-        if (!base) return;
+        const key = Number(uid);
+        let base = this.origin.get(key);
+        if (!base) {
+            base = this.viewEntry(key);
+            if (!base) return;
+            this.origin.set(key, base);
+        }
         base[field] = cloneValue(value);
     }
 
     /**
-     * 记录一次字段编辑。同一 (uid, field) 只有一条意图：更新值与序号，保留最初的比较起点。
+     * 记录一次字段编辑。同一 (uid, field) 只有一条意图：更新值与序号。
+     * 起点只在「这次是这个字段的第一笔」时确定：同一字段续写沿用本轮起点。
      */
     setIntent(uid, field, value) {
         uid = Number(uid);
-        this.ensureOrigin(uid);
         const fields = this.intents.get(uid) || new Map();
         const existing = fields.get(field);
+        if (!existing) this.prepareOrigin(uid);
         this.seq += 1;
         fields.set(field, {
             seq: this.seq,
@@ -218,6 +296,9 @@ export class BookSession {
             originValue: existing ? existing.originValue : this.originValueFor(uid, field),
         });
         this.intents.set(uid, fields);
+        // 用户又输入了：失败退避与「结果未知」的冻结不再挡这一轮
+        this.failures = 0;
+        this.retryAt = 0;
         this.lastTouchedAt = Date.now();
         this.refreshState();
         return this.seq;
@@ -253,7 +334,7 @@ export class BookSession {
     // ---------- 批次与回执 ----------
 
     /**
-     * 冻结一次写入：书实例、条目起点、字段原值、发送值与版本。
+     * 冻结一次写入：书实例、条目起点、字段原值与发送值、本批最大序号。
      * 期间用户可以继续输入，那些意图的 seq 会大于 toSeq。
      */
     beginBatch() {
@@ -261,10 +342,14 @@ export class BookSession {
         const intents = [];
         let maxSeq = 0;
         for (const [uid, fields] of this.intents) {
-            const base = cloneEntry(this.origin.get(uid) || this.observed.get(uid));
+            const base = cloneEntry(this.origin.get(uid) || this.viewEntry(uid));
             if (base) origin.set(uid, base);
             for (const intent of fields.values()) {
-                intents.push({ ...intent, value: cloneValue(intent.value) });
+                intents.push({
+                    ...intent,
+                    value: cloneValue(intent.value),
+                    originValue: cloneValue(intent.originValue),
+                });
                 maxSeq = Math.max(maxSeq, intent.seq);
             }
         }
@@ -277,7 +362,7 @@ export class BookSession {
             intents,
         };
         this.batch = batch;
-        if (intents.length) this.state = 'inflight';
+        if (intents.length && this.state !== 'unverified') this.state = 'inflight';
         this.lastTouchedAt = Date.now();
         return batch;
     }
@@ -296,62 +381,93 @@ export class BookSession {
     /**
      * 应用一批回执。confirmed/already 只清「序号不大于本批」的意图；
      * 更新的输入保留，并把它的比较起点推进到本次确认值。
+     * 冲突/拒绝也只结算本批的意图：发送之后又改的那一笔留到下一轮按新磁盘值判断。
      */
     applyReceipts(batch, receipts) {
+        if (this.state === 'orphan') return { pending: 0 };
         this.writeGen += 1;
         if (this.batch === batch) this.batch = null;
-        if (this.state === 'failed' || this.state === 'unverified') {
-            this.lastError = null;
-            this.unverifiedReason = null;
-        }
+        this.failures = 0;
+        this.retryAt = 0;
         for (const receipt of receipts || []) {
             const uid = Number(receipt.uid);
+            const current = this.getIntent(uid, receipt.field);
             if (receipt.kind === 'confirmed' || receipt.kind === 'already') {
-                const intent = this.getIntent(uid, receipt.field);
                 this.setOriginField(uid, receipt.field, receipt.value);
-                this.setConfirmed(uid, receipt.field, receipt.value, intent ? intent.seq : batch.toSeq);
-                if (!intent) continue;
-                if (intent.seq <= batch.toSeq) this.deleteIntent(uid, receipt.field);
-                else intent.originValue = cloneValue(receipt.value);
+                if (current && current.seq > batch.toSeq) {
+                    // 发送之后又改过：保留更新的草稿，只把起点推进到已确认值
+                    current.originValue = cloneValue(receipt.value);
+                    continue;
+                }
+                this.setConfirmed(uid, receipt.field, receipt.value, batch.toSeq);
+                if (current) this.deleteIntent(uid, receipt.field);
             } else if (receipt.kind === 'conflict') {
-                const intent = this.getIntent(uid, receipt.field);
+                if (current && current.seq > batch.toSeq) {
+                    // 更新的输入还没发出去：下一轮按磁盘新值重新判定，旧发送值不记草稿
+                    continue;
+                }
                 this.conflicts.add({
                     book: this.book,
                     incarnation: this.incarnation,
                     uid,
                     field: receipt.field,
-                    local: intent ? cloneValue(intent.value) : cloneValue(receipt.value),
+                    local: current ? cloneValue(current.value) : cloneValue(receipt.value),
                     disk: receipt.diskValue ?? null,
-                    origin: intent ? cloneValue(intent.originValue) : null,
+                    origin: current ? cloneValue(current.originValue) : null,
                     reason: 'conflict',
                 });
-                this.deleteIntent(uid, receipt.field);
+                if (current) this.deleteIntent(uid, receipt.field);
+            } else if (receipt.kind === 'not-written') {
+                // 核对确认磁盘还是原值：这一笔没落盘，意图留着，下一轮照原起点重写
+                continue;
             } else if (receipt.kind === 'reject') {
                 const fields = this.intents.get(uid);
-                if (fields) {
-                    for (const [field, intent] of [...fields]) {
-                        this.conflicts.add({
-                            book: this.book,
-                            incarnation: this.incarnation,
-                            uid,
-                            field,
-                            local: cloneValue(intent.value),
-                            disk: receipt.diskValue ?? null,
-                            origin: cloneValue(intent.originValue),
-                            reason: receipt.reason || 'rejected',
-                        });
-                    }
-                    this.intents.delete(uid);
+                if (!fields) continue;
+                for (const [field, intent] of [...fields]) {
+                    if (intent.seq > batch.toSeq) continue;   // 更新的输入不受这批拒绝影响
+                    this.conflicts.add({
+                        book: this.book,
+                        incarnation: this.incarnation,
+                        uid,
+                        field,
+                        local: cloneValue(intent.value),
+                        disk: receipt.diskValue ?? null,
+                        origin: cloneValue(intent.originValue),
+                        reason: receipt.reason || 'rejected',
+                    });
+                    fields.delete(field);
                 }
+                if (!fields.size) this.intents.delete(uid);
             }
+        }
+        if (this.state === 'failed') {
+            this.state = 'dirty';
+            this.lastError = null;
         }
         this.lastTouchedAt = Date.now();
         this.refreshState();
-        return this.intentCount() > 0;
+        return { pending: this.intentCount() };
     }
 
-    markUnverified(batch, reason) {
+    /**
+     * 冻结结果未知的那一笔：意图不动、起点不动，并把原发送批次留成不可变证据，
+     * 供后续「核对」按发送值/原值/第三方值分别结算。
+     */
+    markUnverified(batch, reason, { receipts = [], sent = null, posted = true } = {}) {
         if (this.batch === batch) this.batch = null;
+        this.unverifiedBatch = {
+            batch,
+            toSeq: batch.toSeq,
+            intents: batch.intents.map(intent => ({
+                ...intent,
+                value: cloneValue(intent.value),
+                originValue: cloneValue(intent.originValue),
+            })),
+            origin: new Map(batch.origin),
+            receipts: (receipts || []).map(receipt => ({ ...receipt })),
+            sent,
+            posted,
+        };
         this.state = 'unverified';
         this.unverifiedReason = reason || 'unknown-outcome';
         this.lastTouchedAt = Date.now();
@@ -361,13 +477,87 @@ export class BookSession {
         if (this.batch === batch) this.batch = null;
         this.state = 'failed';
         this.lastError = reason || 'write-failed';
+        this.failures = (this.failures || 0) + 1;
+        // 失败退避：首次 3.5 秒，之后翻倍到 1 分钟；用户新输入会立刻清掉退避
+        this.retryAt = Date.now() + Math.min(3500 * 2 ** (this.failures - 1), 60000);
+        this.failedSeq = this.lastSeq();
         this.lastTouchedAt = Date.now();
     }
 
-    resolveUnverified() {
-        if (this.state !== 'unverified') return;
+    /**
+     * 用一份真实权威读核对上一笔未确认的写入。只读、不重放：
+     *   磁盘 == 发送值   → confirmed（已经写进去了，清本批意图、推进起点）
+     *   磁盘 == 原值     → not-written（没写进去，意图留着，下一轮正常重写）
+     *   磁盘 == 第三方值 → conflict（外部改动，进冲突箱，磁盘优先）
+     * 发送之后用户又输入的新意图（seq 更大）一律保留。
+     */
+    reconcileUnverified(diskData) {
+        const pending = this.unverifiedBatch;
+        if (this.state !== 'unverified' || !pending) return { resolved: false, addedConflicts: 0 };
+        const entries = diskData?.entries || {};
+        const receipts = [];
+        for (const intent of pending.intents) {
+            const diskEntry = entries[String(intent.uid)];
+            if (!diskEntry) {
+                receipts.push({ uid: intent.uid, field: intent.field, kind: 'reject', reason: 'missing-target' });
+                continue;
+            }
+            const actual = normField(intent.field, diskEntry[intent.field]);
+            if (sameValue(actual, normField(intent.field, intent.value))) {
+                receipts.push({ uid: intent.uid, field: intent.field, kind: 'confirmed', value: intent.value });
+            } else if (sameValue(actual, normField(intent.field, intent.originValue))) {
+                receipts.push({ uid: intent.uid, field: intent.field, kind: 'not-written', value: intent.value });
+            } else {
+                receipts.push({
+                    uid: intent.uid,
+                    field: intent.field,
+                    kind: 'conflict',
+                    value: intent.value,
+                    diskValue: diskEntry[intent.field] ?? null,
+                });
+            }
+        }
+        const beforeConflicts = this.conflicts.size();
+        this.applyReceipts(pending.batch, receipts);
+        const addedConflicts = this.conflicts.size() - beforeConflicts;
+        this.unverifiedBatch = null;
         this.unverifiedReason = null;
+        this.lastError = null;
+        this.state = 'clean';
         this.refreshState();
+        return { resolved: true, addedConflicts, receipts };
+    }
+
+    /**
+     * 作废这个会话：写入资格立即消失，未结草稿转进全局冲突箱（标孤立），
+     * 观测/起点/确认层全部丢掉。同名重建是另一个实例，不继承任何东西。
+     */
+    invalidate(reason = 'orphan', { draftReason = null } = {}) {
+        if (this.state === 'orphan') return;
+        for (const [uid, fields] of this.intents) {
+            for (const [field, intent] of fields) {
+                this.conflicts.add({
+                    book: this.book,
+                    incarnation: this.incarnation,
+                    uid,
+                    field,
+                    local: cloneValue(intent.value),
+                    disk: null,
+                    origin: cloneValue(intent.originValue),
+                    reason: draftReason || 'orphan',
+                });
+            }
+        }
+        this.intents.clear();
+        this.origin.clear();
+        this.confirmed.clear();
+        this.observed.clear();
+        this.batch = null;
+        this.unverifiedBatch = null;
+        this.unverifiedReason = null;
+        this.state = 'orphan';
+        this.orphanReason = reason;
+        this.lastTouchedAt = Date.now();
     }
 
     refreshState() {
@@ -405,7 +595,8 @@ export class BookSession {
             && this.state !== 'unverified'
             && this.state !== 'failed'
             && this.state !== 'orphan'
-            && !this.batch;
+            && !this.batch
+            && !this.unverifiedBatch;
     }
 
     canDoStructure() {
@@ -422,31 +613,49 @@ export class BookSession {
             touched: this.touchedUids(),
             error: this.lastError,
             unverified: this.unverifiedReason,
-            conflicts: this.conflicts.size(),
+            unverifiedBatch: !!this.unverifiedBatch,
+            failures: this.failures,
+            retryIn: Math.max(0, (this.retryAt || 0) - Date.now()),
+            conflicts: this.conflicts.countFor(this.book),
         };
     }
 }
 
 /**
- * 会话仓库：按书索引，干净会话按 TTL + LRU 回收，脏会话不静默淘汰。
+ * 会话仓库：按书索引，干净会话按 TTL + LRU 回收。
+ * 当前面板正在编辑的那本书由 isPinned 钉住，避免「活跃书闲置超时后起点消失」；
+ * 万一会话仍被回收，seedEntries 会从面板显示的那份列表恢复观测。
+ * 冲突草稿由仓库持有的全局箱子保管，不随会话回收。
  */
 export class SessionStore {
-    constructor({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
+    constructor({ ttl = 30 * 60 * 1000, max = 8, isPinned = null, seedEntries = null } = {}) {
         this.ttl = ttl;
         this.max = max;
         this.map = new Map();
+        this.isPinned = isPinned;
+        this.seedEntries = seedEntries;
+        this.conflicts = new ConflictStore({ max: 200 });
     }
 
-    ensure(book, { incarnation = 0 } = {}) {
+    ensure(book, { incarnation = null } = {}) {
         // 先按 TTL 清理旧会话，再创建本次要返回的那个：否则刚建的干净会话会被自己的回收立刻删掉
         this.evict();
         let session = this.map.get(book);
+        if (session && Number.isFinite(incarnation) && session.incarnation !== incarnation) {
+            // 同一个名字但已经是另一个实例：旧会话作废（草稿进冲突箱），不复活
+            session.invalidate('replaced', { draftReason: 'book-replaced' });
+            this.map.delete(book);
+            session = null;
+        }
         if (!session) {
-            session = new BookSession(book, { incarnation });
+            session = new BookSession(book, {
+                incarnation: Number.isFinite(incarnation) ? incarnation : 0,
+                conflicts: this.conflicts,
+            });
+            const seed = this.seedEntries ? this.seedEntries(book) : null;
+            if (seed && seed.length) session.seedObserved(seed);
             this.map.set(book, session);
             this.enforceMax(session);
-        } else if (Number.isFinite(incarnation) && incarnation !== session.incarnation) {
-            session.incarnation = incarnation;
         }
         session.lastTouchedAt = Date.now();
         return session;
@@ -467,7 +676,14 @@ export class SessionStore {
         return this.map.get(book) || null;
     }
 
-    drop(book) {
+    /**
+     * 主动丢弃一个会话。有未结草稿就先转进冲突箱，不静默丢。
+     */
+    drop(book, { draftReason = 'book-replaced' } = {}) {
+        const session = this.map.get(book);
+        if (session && session.state !== 'orphan' && (session.intentCount() > 0 || session.batch || session.unverifiedBatch)) {
+            session.invalidate('orphan', { draftReason });
+        }
         this.map.delete(book);
     }
 
@@ -483,18 +699,27 @@ export class SessionStore {
         return [...this.map.values()];
     }
 
+    listConflicts(book = null) {
+        return this.conflicts.list(book);
+    }
+
+    takeConflict(id) {
+        return this.conflicts.take(id);
+    }
+
     /**
      * 回收：先按 TTL 清干净会话，再按上限淘汰最久没碰过的干净会话。
-     * 脏/失败/未确认/有批次的会话一律不淘汰。
+     * 当前面板正在编辑的书（isPinned）不回收；脏/失败/未确认/有批次的会话一律不淘汰。
      */
     evict(now = Date.now()) {
         for (const [book, session] of [...this.map]) {
             if (!session.isEvictable()) continue;
+            if (this.isPinned && this.isPinned(session)) continue;
             if (now - session.lastTouchedAt >= this.ttl) this.map.delete(book);
         }
         while (this.map.size > this.max) {
             const candidates = [...this.map.values()]
-                .filter(session => session.isEvictable())
+                .filter(session => session.isEvictable() && !(this.isPinned && this.isPinned(session)))
                 .sort((a, b) => a.lastTouchedAt - b.lastTouchedAt);
             if (!candidates.length) break;
             this.map.delete(candidates[0].book);
