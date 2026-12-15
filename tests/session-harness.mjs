@@ -1,7 +1,7 @@
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { EntryWrites } from '../worldbook-write-guard.js';
-import { SessionStore } from '../worldbook-session.js';
+import { SessionStore, entriesFromBookData, normField } from '../worldbook-session.js';
 import { applySessionWrites, buildSessionPatch, verifySessionPatch } from '../worldbook-session-writer.js';
 
 // 会话引擎（默认路径）的集成 harness：
@@ -108,6 +108,11 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         beforePost: null,       // async (name, data) => undefined | 'fail' | 'unknown-applied' | 'unknown-not-applied'
         failGet: null,          // (name, index) => boolean
         failPost: null,         // (name, data, index) => 'fail' | 'unknown-applied' | ...
+        // 行内控件的独立模型：只在 renderList 或 UI.applyEntryFields 里变，
+        // 所以「只改 STATE 不改控件」的实现能被测出来。
+        controls: new Map(),    // uid -> { field: 展示值 }
+        focus: null,            // {uid, field}：模拟控件获得焦点
+        fieldSyncs: [],         // 每次真的写进控件的字段
     };
 
     let lockDepth = 0;
@@ -193,6 +198,8 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         console,
         localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         SessionStore,
+        entriesFromBookData,
+        normField,
         buildSessionPatch: (data, batch, identity) => buildSessionPatch(data, batch, identity),
         applySessionWrites,
         verifySessionPatch,
@@ -249,6 +256,21 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
             renderList() {
                 h.ui.lastEntries = clone(state.entries);
                 h.ui.renders += 1;
+                // 整表重绘 = 控件与面板对齐：这是「用户此刻看到的值」的唯一刷新点
+                h.controls = new Map((state.entries || []).map(item => [Number(item.uid), clone(item)]));
+            },
+            applyEntryFields(uid, patch = {}) {
+                const key = Number(uid);
+                const shown = h.controls.get(key);
+                if (!shown) return null;
+                const applied = {};
+                for (const [field, value] of Object.entries(patch)) {
+                    if (h.focus && Number(h.focus.uid) === key && h.focus.field === field) continue;
+                    shown[field] = clone(value);
+                    applied[field] = clone(value);
+                    h.fieldSyncs.push({ uid: key, field });
+                }
+                return applied;
             },
             renderRegexEditor: async () => {},
             renderBookSelector() {},
@@ -343,6 +365,20 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         deferred,
         get lockDepth() { return lockDepth; },
         getListeners(name) { return eventListeners.get(name) || []; },
+        /** 用户在某个行内控件上打字：控件先变，再按控件的新值调用 updateEntry。 */
+        type(uid, field, value) {
+            const key = Number(uid);
+            const shown = h.controls.get(key);
+            if (shown) shown[field] = clone(value);
+            h.focus = { uid: key, field };
+            return h.Actions.updateEntry(key, entry => { entry[field] = value; });
+        },
+        focusField(uid, field) { h.focus = { uid: Number(uid), field }; },
+        blur() { h.focus = null; },
+        controlValue(uid, field) {
+            const shown = h.controls.get(Number(uid));
+            return shown ? clone(shown[field]) : undefined;
+        },
     });
     h.Actions.setEngine('session');
     return h;

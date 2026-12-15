@@ -42,7 +42,11 @@ function cloneValue(value) {
 }
 
 function cloneEntry(entry) {
-    return entry ? { ...entry } : null;
+    if (!entry) return null;
+    const next = { ...entry };
+    // 数组按值复制：起点是「用户当时看到的那份」，不能跟着面板数组一起被改
+    if (Array.isArray(next.key)) next.key = next.key.slice();
+    return next;
 }
 
 function sameValue(a, b) {
@@ -54,6 +58,25 @@ function uidOf(raw, fallbackKey) {
     if (Number.isFinite(value)) return value;
     const key = Number(fallbackKey);
     return Number.isFinite(key) ? key : 0;
+}
+
+/**
+ * 把整本书的原始数据（entries 表 + 书级标记）摊成条目列表。
+ * 观测、只读展示、比较起点共用同一套口径，避免同一份数据在不同路径上被解释成不同条目。
+ */
+export function entriesFromBookData(data) {
+    const tags = data?.kelaodeEntryIds && typeof data.kelaodeEntryIds === 'object' ? data.kelaodeEntryIds : {};
+    const out = [];
+    for (const [key, raw] of Object.entries(data?.entries || {})) {
+        if (!raw || typeof raw !== 'object') continue;
+        const uid = uidOf(raw, key);
+        const entry = { ...raw, uid };
+        // 与加载路径同口径：书级表只是旁证，读入时贴到条目上，阶段 A 沿用 R8 的判定
+        const tag = tags[String(uid)] ?? tags[key];
+        if (!entry.kelaodeEntryId && typeof tag === 'string' && tag) entry.kelaodeEntryId = tag;
+        out.push(entry);
+    }
+    return out;
 }
 
 /**
@@ -113,10 +136,15 @@ export class ConflictStore {
 /**
  * 一本书的会话。生命周期从第一次加载开始，到被回收（干净且过期）或标 orphan 为止。
  */
+// 会话实例号：会话被回收后同名重建是另一个实例，批次号也会从头数，
+// 通知去重不能只看书的实例代号和批次号。
+let sessionInstanceSeq = 0;
+
 export class BookSession {
     constructor(book, { incarnation = 0, conflicts = null } = {}) {
         this.book = book;
         this.incarnation = incarnation;
+        this.instanceId = ++sessionInstanceSeq;
         this.epoch = 1;
 
         this.observed = new Map();      // uid -> 条目（最近一次权威读）
@@ -133,6 +161,7 @@ export class BookSession {
         this.seq = 0;                   // 意图序号，单调递增
         this.readSeq = 0;               // 读序号
         this.writeGen = 0;              // 确认写入代次
+        this.accepted = null;           // {data, readSeq}：最近一次真正被接纳的权威快照
         this.batch = null;
         this.batchSeq = 0;
         this.failures = 0;              // 连续失败次数（退避用）
@@ -169,21 +198,28 @@ export class BookSession {
     observe(data, token) {
         if (!this.acceptRead(token)) return false;
         const next = new Map();
-        const tags = data?.kelaodeEntryIds && typeof data.kelaodeEntryIds === 'object' ? data.kelaodeEntryIds : {};
-        for (const [key, raw] of Object.entries(data?.entries || {})) {
-            if (!raw || typeof raw !== 'object') continue;
-            const uid = uidOf(raw, key);
-            const entry = { ...raw, uid };
-            // 与加载路径同口径：书级表只是旁证，读入时贴到条目上，阶段 A 沿用 R8 的判定
-            const tag = tags[String(uid)] ?? tags[key];
-            if (!entry.kelaodeEntryId && typeof tag === 'string' && tag) entry.kelaodeEntryId = tag;
-            next.set(uid, entry);
-        }
+        for (const entry of entriesFromBookData(data)) next.set(entry.uid, entry);
         this.observed = next;
+        // 只留引用：调用方每次读都会拿到新的克隆，这里不复制整本，避免千条级会话按书存两份
+        this.accepted = { data, readSeq: token.readSeq };
         this.reconcileConfirmed();
         this.lastTouchedAt = Date.now();
         this.refreshState();
         return true;
+    }
+
+    /** 最近一次被接纳的权威快照（写后核对、兼容通知都以它为准）。 */
+    lastAcceptedData() {
+        return this.accepted ? this.accepted.data : null;
+    }
+
+    /**
+     * 有没有比 token 更晚被接纳的权威快照。写后核对的旧回包不能发布，
+     * 但可以用这份更新的快照来结算本批字段。
+     */
+    acceptedSince(token) {
+        if (!this.accepted || !this.accepted.data || !token) return null;
+        return this.accepted.readSeq >= token.readSeq ? this.accepted.data : null;
     }
 
     /**
@@ -247,10 +283,15 @@ export class BookSession {
      * 新一轮编辑的起点：只有这个 uid 没有未结意图时才重建，取用户此刻看到的
      * 最新已接受值。同一轮里在途续写不重算，B 在途时输入的 C 仍以本轮起点比较。
      */
-    prepareOrigin(uid) {
+    prepareOrigin(uid, originEntry = null) {
         const key = Number(uid);
         const pending = this.intents.get(key);
         if (pending && pending.size) return this.origin.get(key) || null;
+        if (originEntry && typeof originEntry === 'object') {
+            const entry = cloneEntry(originEntry);
+            this.origin.set(key, entry);
+            return entry;
+        }
         const view = this.viewEntry(key);
         if (!view) return this.origin.get(key) || null;
         this.origin.set(key, view);
@@ -282,11 +323,18 @@ export class BookSession {
      * 记录一次字段编辑。同一 (uid, field) 只有一条意图：更新值与序号。
      * 起点只在「这次是这个字段的第一笔」时确定：同一字段续写沿用本轮起点。
      */
-    setIntent(uid, field, value) {
+    setIntent(uid, field, value, { originValue = undefined, originPresent = false, originEntry = null } = {}) {
         uid = Number(uid);
         const fields = this.intents.get(uid) || new Map();
         const existing = fields.get(field);
-        if (!existing) this.prepareOrigin(uid);
+        if (!existing) {
+            this.prepareOrigin(uid, originEntry);
+            // 起点取「这个字段第一次编辑时控件实际展示的值」：面板可能还没来得及把
+            // 外部已落盘的 X 显示出来，那时 observed 已经是 X，但用户看到的是 A。
+            if (originPresent || originEntry) {
+                this.setOriginField(uid, field, originPresent ? originValue : normField(field, undefined));
+            }
+        }
         this.seq += 1;
         fields.set(field, {
             seq: this.seq,
@@ -307,6 +355,11 @@ export class BookSession {
     getIntent(uid, field) {
         const fields = this.intents.get(Number(uid));
         return fields ? (fields.get(field) || null) : null;
+    }
+
+    hasIntent(uid, field) {
+        const fields = this.intents.get(Number(uid));
+        return !!fields && fields.has(field);
     }
 
     deleteIntent(uid, field) {
@@ -444,6 +497,8 @@ export class BookSession {
             this.state = 'dirty';
             this.lastError = null;
         }
+        // 观测已经追平确认值的字段不再需要第二层，避免下一轮把它当成第三个值
+        this.reconcileConfirmed();
         this.lastTouchedAt = Date.now();
         this.refreshState();
         return { pending: this.intentCount() };
@@ -552,6 +607,7 @@ export class BookSession {
         this.origin.clear();
         this.confirmed.clear();
         this.observed.clear();
+        this.accepted = null;
         this.batch = null;
         this.unverifiedBatch = null;
         this.unverifiedReason = null;

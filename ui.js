@@ -3389,6 +3389,80 @@ export const UI = {
                 if (entry) this.openContentPopup(entry, e.target);
             }
         });
+    },
+
+    /**
+     * 把已经确认落盘、又不在本地草稿里的字段差量写进行内控件，不重绘整张列表。
+     * 正在聚焦的控件一律跳过：用户手上正编着的那份优先，界面不能在他打字时被换掉。
+     * 返回真正写进控件的字段（值已按控件口径归一），调用方据此把 STATE 更新成同一份，
+     * 保证「界面看到的」和「面板里的」不会分叉。
+     */
+    applyEntryFields(uid, patch = {}) {
+        const card = document.querySelector(`.wb-card[data-uid="${uid}"]`);
+        if (!card) return null;
+        const active = document.activeElement;
+        const applied = {};
+        const free = input => !!input && input !== active;
+
+        if (Object.hasOwn(patch, 'comment')) {
+            const input = card.querySelector('.inp-name');
+            if (free(input)) {
+                const value = String(patch.comment ?? '');
+                input.value = value;
+                applied.comment = value;
+            }
+        }
+        if (Object.hasOwn(patch, 'order')) {
+            const input = card.querySelector('.inp-order');
+            if (free(input)) {
+                const value = Number(patch.order ?? 0);
+                input.value = String(value);
+                applied.order = value;
+            }
+        }
+        if (Object.hasOwn(patch, 'depth')) {
+            const input = card.querySelector('.inp-pos-depth');
+            if (free(input)) {
+                const value = Number(patch.depth ?? 4);
+                input.value = String(value);
+                applied.depth = value;
+            }
+        }
+        if (Object.hasOwn(patch, 'disable')) {
+            const input = card.querySelector('.inp-enable');
+            if (free(input)) {
+                const disabled = !!patch.disable;
+                input.checked = !disabled;
+                card.classList.toggle('disabled', disabled);
+                applied.disable = disabled;
+            }
+        }
+        if (Object.hasOwn(patch, 'constant')) {
+            const input = card.querySelector('.inp-type');
+            if (free(input)) {
+                const constant = !!patch.constant;
+                input.checked = constant;
+                applied.constant = constant;
+            }
+        }
+        if (Object.hasOwn(patch, 'position')) {
+            const input = card.querySelector('.inp-pos');
+            if (free(input)) {
+                const position = typeof patch.position === 'number' ? patch.position : 1;
+                const posStr = WI_POSITION_MAP[position] || 'after_character_definition';
+                input.value = posStr;
+                const depthInput = card.querySelector('.inp-pos-depth');
+                const posWrapper = card.querySelector('.wb-pos-wrapper');
+                if (depthInput) depthInput.style.display = posStr === 'at_depth' ? 'block' : 'none';
+                if (posWrapper) posWrapper.classList.toggle('show-depth', posStr === 'at_depth');
+                applied.position = position;
+            }
+        }
+        if (Object.hasOwn(applied, 'comment')) {
+            const entry = STATE.entries.find(item => Number(item?.uid) === Number(uid));
+            card.dataset.searchText = `${applied.comment} ${entry?.content || ''}`.toLowerCase();
+        }
+        return applied;
     }
 };
 

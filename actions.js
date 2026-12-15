@@ -9,7 +9,7 @@ import { UI } from './ui.js';
 import { logger } from './logger.js';
 import { EntryWrites } from './worldbook-write-guard.js';
 import { acceptBookSnapshot, isSelfWrite, notifyBookUpdated, postBook, readBookFromDisk } from './worldbook-io.js';
-import { SessionStore } from './worldbook-session.js';
+import { SessionStore, entriesFromBookData, normField } from './worldbook-session.js';
 import { applySessionWrites, buildSessionPatch, verifySessionPatch } from './worldbook-session-writer.js';
 import { TokenStats } from './worldbook-tokens.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
@@ -47,6 +47,18 @@ function activeEntriesFor(book) {
 
 // 失败按书退避：最多自动试这么多次，之后要等用户新输入或手动重试。
 const SAVE_MAX_AUTO_RETRIES = 5;
+
+// 已经确认落盘的字段里，可以安全同步到行内控件的那几个。
+// 正文与关键词只在弹窗里出现，弹窗自己保留打开时的快照，不参与自动同步。
+const SYNC_FIELDS = ['comment', 'order', 'depth', 'disable', 'constant', 'selective', 'position'];
+
+function cloneField(value) {
+    return Array.isArray(value) ? value.slice() : value;
+}
+
+function sameFieldValue(field, a, b) {
+    return JSON.stringify(normField(field, a)) === JSON.stringify(normField(field, b));
+}
 
 function sessionAutoFlushable(session) {
     if (session.state === 'unverified' || session.state === 'orphan') return false;
@@ -247,7 +259,7 @@ export const Actions = {
         return true;
     },
 
-    async flushBookSession(book, { waitForInflight = false, auto = false } = {}) {
+    async flushBookSession(book, { waitForInflight = false, auto = false, skipReconcile = false } = {}) {
         const session = this.sessionFor(book);
         if (this.isStaleSession(session)) return true;
         if (sessionFlights.has(book)) {
@@ -255,7 +267,9 @@ export const Actions = {
             return waitForInflight ? inflight : true;
         }
         // 上笔结果未知：先做一次只读核对。核对得出来就退出 unverified；读不到就一直保持，等下次触发。
-        if (session.state === 'unverified') {
+        // 切回这本书的加载会自己发一次权威读，那个读兼做核对（见 loadBook 的 skipReconcile），
+        // 否则同一次切换会连发两次 GET。
+        if (session.state === 'unverified' && !skipReconcile) {
             const reconciled = await this.reconcileSession(session);
             if (!reconciled || !session.intentCount()) return true;
         }
@@ -291,6 +305,7 @@ export const Actions = {
      */
     async reconcileSession(session, { disk = null, render = true } = {}) {
         if (!session || session.state !== 'unverified' || !session.unverifiedBatch) return false;
+        const pending = session.unverifiedBatch;
         let data = disk;
         if (!data) {
             const token = session.beginRead();
@@ -308,6 +323,11 @@ export const Actions = {
         const result = session.reconcileUnverified(data);
         if (!result?.resolved) return false;
         if (result.addedConflicts) this.warnSessionConflicts(session, result.addedConflicts);
+        // 这一批真的写进去了（盘上就是发送值）：按批次补一次兼容通知，负载用刚读到的权威快照。
+        // already/conflict/reject 不在这里冒充成功写入。
+        if (pending?.posted && (result.receipts || []).some(receipt => receipt.kind === 'confirmed')) {
+            await this.notifySessionBatch(session, pending.batch, data);
+        }
         if (render && session.book === STATE.currentBookName) {
             try { this.applySessionView(session); } catch (error) {
                 logger.warn('会话视图刷新失败', { error: String(error?.message || error) });
@@ -315,6 +335,23 @@ export const Actions = {
         }
         if (session.intentCount() && session.state === 'dirty') this.schedulePendingRetry();
         return true;
+    },
+
+    /**
+     * 兼容通知的唯一出口：按批次只发一次，负载是最新已接受快照。
+     * 必须在写入锁之外调用（监听器可能重入写队列）。
+     */
+    async notifySessionBatch(session, batch, data) {
+        if (!session || !batch || !data) return;
+        try {
+            await notifyBookUpdated(session.book, data, {
+                incarnation: session.incarnation,
+                instanceId: session.instanceId,
+                batchId: batch.id,
+            });
+        } catch (error) {
+            logger.warn('世界书更新通知失败', { error: String(error?.message || error) });
+        }
     },
 
     warnSessionConflicts(session, added) {
@@ -354,12 +391,16 @@ export const Actions = {
                 case 'noop': {
                     // 权威读没产生补丁，但那份 disk 仍是最新事实：接受它，界面与宿主缓存才不会停在旧值
                     if (outcome.disk && outcome.token) {
-                        acceptBookSnapshot(session.book, outcome.disk);
-                        session.observe(outcome.disk, outcome.token);
+                        // 仍然有效才发布：出锁之后若有更晚的读被接纳，这份回包只能当历史
+                        if (session.acceptRead(outcome.token, { strict: true })) {
+                            acceptBookSnapshot(session.book, outcome.disk);
+                            session.observe(outcome.disk, session.beginRead());
+                        }
                     }
                     const beforeConflicts = session.conflicts.size();
                     session.applyReceipts(batch, outcome.receipts);
                     const added = session.conflicts.size() - beforeConflicts;
+                    this.syncSessionPanel(session);
                     await this.afterSessionReceipts(session, { refresh: added > 0, added });
                     break;
                 }
@@ -432,23 +473,83 @@ export const Actions = {
             disk = null;
         }
         if (this.isStaleSession(session)) return;
-        if (!disk || !session.acceptRead(token, { strict: false })) {
+        // 「核对这次写了什么」和「能不能更新整本书」分开：
+        // 只有仍然有效的读（书实例、写代次、读序号都对得上）才可以发布到宿主缓存、观测与通知；
+        // 迟到的旧回包最多拿来核对本批字段，不推进界面、不覆盖更新的快照。
+        const basis = this.verifyBasis(session, token, disk);
+        if (!basis) {
             // 写已经发出去了，但没能确认落盘：不推进起点，标未确认并留下原批次
-            session.markUnverified(batch, 'readback-failed', {
+            session.markUnverified(batch, disk ? 'stale-readback' : 'readback-failed', {
                 receipts: outcome.receipts || [], sent: outcome.next || null, posted: true,
             });
-            toastr.warning('已提交写入但没能确认落盘，编辑已保留');
+            toastr.warning(disk
+                ? '已提交写入，但核对读到的是更早的状态；编辑已保留，稍后核对落盘'
+                : '已提交写入但没能确认落盘，编辑已保留');
+            this.schedulePendingRetry();
             return;
         }
-        const receipts = verifySessionPatch(disk, outcome.receipts);
+        const receipts = verifySessionPatch(basis.data, outcome.receipts);
         const beforeConflicts = session.conflicts.size();
         session.applyReceipts(batch, receipts);
         const added = session.conflicts.size() - beforeConflicts;
-        acceptBookSnapshot(session.book, disk);
-        session.observe(disk, session.beginRead());
-        // 普通字段保存成功也要让宿主和其它插件知道：锁外只发一次，参数保持原样
-        await notifyBookUpdated(session.book, disk);
+        if (basis.fresh) {
+            acceptBookSnapshot(session.book, disk);
+            session.observe(disk, session.beginRead());
+        }
+        // 普通字段保存成功也要让宿主和其它插件知道：锁外只发一次，负载取最新已接受的快照
+        await this.notifySessionBatch(session, batch, session.lastAcceptedData() || basis.data);
+        this.syncSessionPanel(session);
         await this.afterSessionReceipts(session, { refresh: added > 0, added });
+    },
+
+    /**
+     * 写后核对的依据。先看这次读是否仍然算数；不算数时，如果会话已经接纳了更晚的读，
+     * 就用那份来核本批字段——旧回包不能倒灌观测、宿主缓存或通知。
+     */
+    verifyBasis(session, token, disk) {
+        if (disk && session.acceptRead(token, { strict: true })) return { data: disk, fresh: true };
+        const newer = session.acceptedSince(token);
+        if (newer) return { data: newer, fresh: false };
+        return null;
+    },
+
+    /**
+     * 把已确认落盘、又不在本批意图里的字段差量同步到面板：
+     * 用户没有重载也要看到别的页面已经改好的 X。正在输入/聚焦的控件由 UI 层跳过，
+     * 这里只镜像 UI 真正应用成功的字段，保证「界面显示的」和「面板里的」始终是同一份。
+     */
+    syncSessionPanel(session) {
+        if (!session || session.state === 'orphan') return 0;
+        if (session.book !== STATE.currentBookName || STATE.entriesBookName !== session.book) return 0;
+        if (!STATE.entriesIntentId || !Array.isArray(STATE.entries) || !STATE.entries.length) return 0;
+        if (typeof UI.applyEntryFields !== 'function') return 0;
+        let total = 0;
+        for (const entry of STATE.entries) {
+            if (!entry || !Number.isFinite(Number(entry.uid))) continue;
+            const uid = Number(entry.uid);
+            const view = session.viewEntry(uid);
+            if (!view) continue;
+            const patch = {};
+            for (const field of SYNC_FIELDS) {
+                if (session.hasIntent(uid, field)) continue;   // 本地草稿优先，不拿盘值盖掉
+                if (sameFieldValue(field, entry[field], view[field])) continue;
+                patch[field] = cloneField(view[field]);
+            }
+            if (!Object.keys(patch).length) continue;
+            const applied = UI.applyEntryFields(uid, patch);
+            if (!applied) continue;
+            for (const [field, value] of Object.entries(applied)) {
+                entry[field] = cloneField(value);
+                total += 1;
+            }
+            // selective 没有独立控件，但类型开关会把它一起写成意图：跟着同一次已接受快照对齐，
+            // 免得下一轮把旧值当成「第三个值」报冲突。
+            if (Object.hasOwn(applied, 'constant') && Object.hasOwn(patch, 'selective')
+                && !Object.hasOwn(applied, 'selective')) {
+                entry.selective = cloneField(patch.selective);
+            }
+        }
+        return total;
     },
 
     async afterSessionReceipts(session, { refresh = false, added = 0 } = {}) {
@@ -1002,7 +1103,12 @@ export const Actions = {
         if (useSessions) {
             // 只结这本书自己那笔；不等在途、也不因为别的书失败而取消这次切换。
             // 本书没结算的意图留在会话里，回来时按草稿恢复。
-            this.flushBookSession(name, { waitForInflight: false }).catch(() => {});
+            // 未确认的书跳过高频抢跑的核对：这次加载自己的直读兼做核对，一次 GET 结清。
+            const preSession = this.sessionFor(name);
+            this.flushBookSession(name, {
+                waitForInflight: false,
+                skipReconcile: preSession.state === 'unverified',
+            }).catch(() => {});
         } else {
             try {
                 await this.flushPendingSave();
@@ -1027,6 +1133,7 @@ export const Actions = {
 
         try {
             let loadedEntries = null;
+            let provisional = false;
             if (useSessions) {
                 const session = this.sessionFor(name);
                 let rawData = null;
@@ -1041,20 +1148,31 @@ export const Actions = {
                     } catch (error) {
                         logger.warn('权威读取失败，退回宿主缓存', { book: name, error: String(error?.message || error) });
                     }
-                    if (!rawData) rawData = await getContext().loadWorldInfo(name);
-                    if (!rawData) throw new Error(`Worldbook ${name} not found`);
+                    if (!rawData) {
+                        // 宿主 loadWorldInfo 可能直接命中客户端缓存：503 时它照样返回旧内容。
+                        // 这类数据只配临时展示——不观测、不核销、不写缓存、不授写权、不发事件，
+                        // 否则一次持续失败的读取就能把 unverified 错误结清。
+                        const cached = await getContext().loadWorldInfo(name);
+                        if (!cached) throw new Error(`Worldbook ${name} not found`);
+                        loadedEntries = entriesFromBookData(cached);
+                        provisional = true;
+                        break;
+                    }
                     observed = session.observe(rawData, token);
                 }
-                if (!observed) {
+                if (!provisional && !observed) {
                     // 连续被更晚的读抢先：交给更晚的那次加载，不覆盖它的授权
                     this.dropLoadIntent(intent);
                     return;
                 }
-                // 上次保存结果未知的话，这份权威读正好用来核对：发送值/原值/第三方值分别结算
-                if (session.state === 'unverified') {
-                    await this.reconcileSession(session, { disk: rawData, render: false });
+                if (!provisional) {
+                    // 上次保存结果未知的话，这份权威读正好用来核对：发送值/原值/第三方值分别结算。
+                    // 复用同一次读取，不再另发核对请求。
+                    if (session.state === 'unverified') {
+                        await this.reconcileSession(session, { disk: rawData, render: false });
+                    }
+                    acceptBookSnapshot(name, rawData);
                 }
-                acceptBookSnapshot(name, rawData);
             } else {
                 loadedEntries = await API.loadBook(name);
             }
@@ -1071,7 +1189,7 @@ export const Actions = {
 
             // 会话引擎的视图是派生物的：observed 之上叠 confirmed 与 intents，
             // 所以重载不会把本地草稿冲掉，也不会把磁盘里的旧值当成新编辑
-            STATE.entries = useSessions
+            STATE.entries = useSessions && !provisional
                 ? this.sessionFor(name).materialize()
                 : loadedEntries;
             STATE.entriesBookName = name;
@@ -1089,8 +1207,14 @@ export const Actions = {
                 TokenStats.beginLoad(this.tokenIdentity(intent), { force: true });
             }
 
-            // 读回的这个列表现在才获得写权：其余入口都拿不到这份凭据
-            EntryWrites.finishLoad(name, STATE.entries);
+            if (provisional) {
+                // 缓存内容只配看：不授予写权，编辑、排序、结构操作都按「不是当前列表」拒绝
+                EntryWrites.abandonLoad();
+                toastr.warning('权威读取失败，面板暂时只显示缓存内容，编辑已暂停；请重试加载');
+            } else {
+                // 读回的这个列表现在才获得写权：其余入口都拿不到这份凭据
+                EntryWrites.finishLoad(name, STATE.entries);
+            }
 
             UI.updateHeaderInfo();
             UI.renderList();
@@ -1138,13 +1262,19 @@ export const Actions = {
         if (useSessions) {
             // 会话引擎：先记下改前的值，交给 updater 之后就按字段记意图。
             // 视图这一份仍就地更新（输入框要立刻反映），但真源是 session.intents。
+            // 这份 before 就是用户此刻看到的值（面板与控件按同一个口径维护）：
+            // 别的页面已经落盘、只是还没显示的时候，起点仍取展示值，不能拿后台的 X 当起点。
             const before = { ...entry };
             updater(entry);
             const session = this.sessionFor(target.book);
             for (const field of Object.keys(entry)) {
                 if (field === 'uid') continue;
                 if (JSON.stringify(before[field]) !== JSON.stringify(entry[field])) {
-                    session.setIntent(entry.uid, field, entry[field]);
+                    session.setIntent(entry.uid, field, entry[field], {
+                        originEntry: before,
+                        originValue: before[field],
+                        originPresent: Object.hasOwn(before, field),
+                    });
                 }
             }
         } else {

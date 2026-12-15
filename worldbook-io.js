@@ -18,12 +18,30 @@ export function isSelfWrite(name) {
     return !!name && selfWrites.has(name);
 }
 
+// 兼容通知按「书实例 + 批次」结算：同一批写入无论经过核对、恢复还是重读，都只通知一次。
+// 只保留最近一小段，避免一次会话里无限增长。
+const notifiedBatches = new Map();
+const NOTIFIED_KEEP = 64;
+
 /**
  * 写入成功后的兼容通知：参数保持原生格式 (name, data)，来源信息只做本模块内部标记。
  * 调用方必须在写入锁之外调用，且一次写入只发一次，避免监听器重入写队列。
+ *
+ * 传了 batchId 时按 (书实例, 批次, 书) 去重：恢复路径与正常核对共用同一个出口，
+ * 重复触发不会发第二条；data 必须是「最新已接受快照」，不是某次迟到的旧回包。
  */
-export async function notifyBookUpdated(name, data) {
+export async function notifyBookUpdated(name, data, { incarnation = 0, instanceId = 0, batchId = null } = {}) {
     if (!name) return;
+    if (batchId !== null && batchId !== undefined) {
+        // 在 await 之前登记：监听器重入时看到的是「已经通知过」
+        // 会话回收后同名重建会从批次 1 重新数，所以键里带会话实例号
+        const key = `${name}\u0000${incarnation}\u0000${instanceId}\u0000${batchId}`;
+        if (notifiedBatches.has(key)) return;
+        notifiedBatches.set(key, true);
+        while (notifiedBatches.size > NOTIFIED_KEEP) {
+            notifiedBatches.delete(notifiedBatches.keys().next().value);
+        }
+    }
     selfWrites.add(name);
     try {
         await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
