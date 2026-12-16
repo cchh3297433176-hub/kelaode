@@ -424,7 +424,7 @@ export const Actions = {
                         }
                     }
                     const beforeConflicts = session.conflicts.size();
-                    session.applyReceipts(batch, outcome.receipts);
+                    session.applyReceipts(batch, outcome.receipts, { data: outcome.disk || null });
                     const added = session.conflicts.size() - beforeConflicts;
                     this.syncSessionPanel(session);
                     await this.afterSessionReceipts(session, { refresh: added > 0, added });
@@ -437,7 +437,7 @@ export const Actions = {
                     const beforeConflicts = session.conflicts.size();
                     session.applyReceipts(batch, batch.intents.map(intent => ({
                         uid: intent.uid, field: intent.field, kind: 'reject', reason: 'missing-target',
-                    })));
+                    })), { data: null });
                     const added = session.conflicts.size() - beforeConflicts;
                     await this.afterSessionReceipts(session, { refresh: true, added });
                     break;
@@ -485,7 +485,7 @@ export const Actions = {
         session.noteBatchPlan(batch, plan.expectedByUid);
         if (!plan.writes.size) return { status: 'noop', receipts: plan.receipts, disk, token };
 
-        const next = applySessionWrites(disk, plan.writes);
+        const next = applySessionWrites(disk, plan.writes, plan.keys);
         const posted = await postBook(session.book, next);
         if (posted.status === 'sent') return { status: 'posted', receipts: plan.receipts, next, disk };
         if (posted.status === 'unknown') return { status: 'unknown', error: posted.error, receipts: plan.receipts, next };
@@ -518,7 +518,7 @@ export const Actions = {
         }
         const receipts = verifySessionPatch(basis.data, outcome.receipts, batch.expectedByUid);
         const beforeConflicts = session.conflicts.size();
-        session.applyReceipts(batch, receipts);
+        session.applyReceipts(batch, receipts, { data: basis.data });
         const added = session.conflicts.size() - beforeConflicts;
         if (basis.fresh) {
             acceptBookSnapshot(session.book, disk);
@@ -578,6 +578,8 @@ export const Actions = {
                 entry[field] = cloneField(value);
                 total += 1;
             }
+            // 控件真的换了值：这一行的展示快照要跟着走，下一轮起点仍取用户看到的这份。
+            session.noteDisplayedEntry(uid, entry);
             // selective 没有独立控件，但类型开关会把它一起写成意图：跟着同一次已接受快照对齐，
             // 免得下一轮把旧值当成「第三个值」报冲突。
             if (Object.hasOwn(applied, 'constant') && Object.hasOwn(patch, 'selective')
@@ -614,6 +616,8 @@ export const Actions = {
         STATE.entries = entries;
         STATE.entriesBookName = session.book;
         indexPanelEntries(STATE.entries);
+        // 列表真正安装时冻结每一行的身份证据；后续 observe 不把新标灌回旧行。
+        session.installPanelRows(STATE.entries);
         // 整表重绘后控件就是派生视图的一份拷贝，不需要再逐条补同步
         session.clearAllPanelSync();
         if (EntryWrites.isLoading?.()) return;
@@ -1251,6 +1255,8 @@ export const Actions = {
                 if (scoreA !== scoreB) return scoreB - scoreA;
                 return (a.order ?? 0) - (b.order ?? 0) || a.uid - b.uid;
             });
+            // 列表真正安装时冻结每一行的身份证据；后续 observe 不把新标灌回旧行。
+            this.sessionFor(name).installPanelRows(STATE.entries);
 
             // 加载期间换过模型/分词器的话，代次已经被作废；这里按读回的列表补一代，
             // 不让统计停在空的 0/12
@@ -1299,7 +1305,7 @@ export const Actions = {
         return STATE.editLock;
     },
 
-    updateEntry(uid, updater, token = null) {
+    updateEntry(uid, updater, token = null, targetEvidence = null) {
         // 过期列表不能成为编辑来源：它可能已经被更新的加载覆盖
         const target = this.verifiedEntryTarget('entry-edit', token);
         if (!target) {
@@ -1310,41 +1316,45 @@ export const Actions = {
         const entry = target.entries.find(e => e.uid === uid);
         if (!entry) return false;
 
+        // updater 先跑在单条独立候选上：校验通过后才把允许字段提交给真实行与意图。
+        // 失败时原行、索引、意图、基线完全不变，不会出现「拒绝前先改了 live 对象」。
+        const before = { ...entry };
+        if (Array.isArray(before.key)) before.key = before.key.slice();
+        const candidate = { ...entry };
+        if (Array.isArray(candidate.key)) candidate.key = candidate.key.slice();
+        const originalUid = entry.uid;
+        updater(candidate);
+        if (candidate.uid !== originalUid) {
+            // uid 是写权凭据，不是用户字段：改了就整笔拒绝，不为新 uid 找目标
+            logger.warn(`条目编辑被拒绝：updater 改了 uid（${originalUid} → ${candidate.uid}）`);
+            return false;
+        }
+        // 身份标记是凭据，不接受通用 updater 改动（混在普通字段里也一样）。
+        if (JSON.stringify(candidate.kelaodeEntryId) !== JSON.stringify(before.kelaodeEntryId)) {
+            if (Object.hasOwn(before, 'kelaodeEntryId')) candidate.kelaodeEntryId = before.kelaodeEntryId;
+            else delete candidate.kelaodeEntryId;
+        }
+        const changed = Object.keys(candidate).filter(field => field !== 'uid'
+            && field !== 'kelaodeEntryId'
+            && JSON.stringify(candidate[field]) !== JSON.stringify(before[field]));
+        const copyField = value => (Array.isArray(value) ? value.slice() : value);
         if (useSessions) {
-            // 会话引擎：先记下改前的值，交给 updater 之后就按字段记意图。
-            // 视图这一份仍就地更新（输入框要立刻反映），但真源是 session.intents。
-            // 这份 before 就是用户此刻看到的值（面板与控件按同一个口径维护）：
-            // 别的页面已经落盘、只是还没显示的时候，起点仍取展示值，不能拿后台的 X 当起点。
-            const before = { ...entry };
-            const originalUid = entry.uid;
-            updater(entry);
-            // 身份标记是凭据，不接受通用 updater 改动（混在普通字段里也一样）
-            if (JSON.stringify(entry.kelaodeEntryId) !== JSON.stringify(before.kelaodeEntryId)) {
-                if (Object.hasOwn(before, 'kelaodeEntryId')) entry.kelaodeEntryId = before.kelaodeEntryId;
-                else delete entry.kelaodeEntryId;
-            }
-            if (entry.uid !== originalUid) {
-                // uid 是写权凭据，不是用户字段：改了就整笔拒绝，不为新 uid 找目标
-                logger.warn(`条目编辑被拒绝：updater 改了 uid（${originalUid} → ${entry.uid}）`);
-                return false;
-            }
             const session = this.sessionFor(target.book);
-            for (const field of Object.keys(entry)) {
-                if (field === 'uid') continue;
-                if (field === 'kelaodeEntryId') continue;
-                if (JSON.stringify(before[field]) !== JSON.stringify(entry[field])) {
-                    session.setIntent(entry.uid, field, entry[field], {
-                        originEntry: before,
-                        originValue: before[field],
-                        originPresent: Object.hasOwn(before, field),
-                    });
-                }
+            for (const field of changed) {
+                entry[field] = copyField(candidate[field]);
+                // 起点取用户此刻看到的值；身份证据由会话在第一次 setIntent 时冻结。
+                session.setIntent(entry.uid, field, entry[field], {
+                    originEntry: before,
+                    originValue: before[field],
+                    originPresent: Object.hasOwn(before, field),
+                    targetEvidence,
+                });
             }
-        } else {
+        } else if (changed.length) {
             // 基线必须在动手之前拍：第一次编辑时记下「改前的样子」，
             // 之后同一本书的编辑沿用它，失败过的值不会被当成已保存的基线
             const record = this.beginEntryRound(target);
-            updater(entry);
+            for (const field of changed) entry[field] = copyField(candidate[field]);
             record.revision += 1;
             record.entries = target.entries;
         }
@@ -1374,11 +1384,20 @@ export const Actions = {
      * 正文弹窗保存：正文和关键词一次写入，凭据与条目身份在提交时统一复核。
      * 失败时调用方保持弹窗打开，草稿不丢。
      */
-    applyEntryDraft(token, uid, patch = {}) {
+    applyEntryDraft(token, uid, patch = {}, targetEvidence = null) {
         return this.updateEntry(uid, entry => {
             if (Object.hasOwn(patch, 'content')) entry.content = patch.content;
             if (Object.hasOwn(patch, 'key')) entry.key = patch.key;
-        }, token);
+        }, token, targetEvidence);
+    },
+
+    /** 弹窗打开时冻结目标身份证据；提交时把它带回去，旧弹窗不能借到替换对象的新标。 */
+    captureEntryEvidence(uid, token = null) {
+        const owned = token ? (EntryWrites.stillOwned(token) ? token : null) : EntryWrites.capture();
+        if (!owned) return null;
+        const session = sessions.get(owned.book);
+        const row = session?.displayedEvidence?.get(Number(uid));
+        return row ? structuredClone(row) : null;
     },
 
     /**

@@ -70,7 +70,7 @@ test('跨页面：另一页改过的字段和新增条目都保住，只写自�
     const result = await api.saveEntryDiff('A', before, after);
     assert.equal(result.ok, true);
     assert.equal(result.changed, 1);
-    assert.deepEqual(result.changedUids, [1]);
+    assert.deepEqual([...result.changedUids], [1]);
     assert.deepEqual(result.conflicts, []);
     assert.equal(typeof result.tags['1'], 'string', '同一笔带回本页补的标记');
     assert.equal(disk.A.entries['1'].comment, 'A1-edit');
@@ -102,6 +102,25 @@ test('条目在别处被删：报告删除冲突，不复活', async () => {
     const result = await api.saveEntryDiff('A', before, after);
     assert.equal(JSON.stringify(result.conflicts), JSON.stringify([{ uid: 2, fields: [], deleted: true }]));
     assert.equal(disk.A.entries['2'], undefined, '已经被删的条目不能写回来');
+});
+
+test('API：键错位 / 别名键不写入，原始 JSON 完全不变（B1.1）', async () => {
+    const weird = {
+        A: {
+            entries: {
+                '01': { uid: 1, key: ['k'], comment: 'one', content: 'one', order: 0, kelaodeEntryId: 'T' },
+                '1': { uid: 3, key: ['k'], comment: 'three', content: 'three', order: 0, kelaodeEntryId: 'U' },
+            },
+        },
+    };
+    const { api, disk, writes } = makeApi(weird);
+    const before = [{ uid: 1, key: ['k'], comment: 'one', content: 'one', order: 0, kelaodeEntryId: 'T' }];
+    const after = [{ ...before[0], order: 42 }];
+    const result = await api.saveEntryDiff('A', before, after);
+    assert.equal(result.changed, 0);
+    assert.deepEqual(disk, weird, '拒写时原始 JSON 不变');
+    assert.equal(writes.length, 0);
+    assert.equal(result.conflicts[0]?.reason, 'missing-target');
 });
 
 test('新增条目按磁盘最大 uid 排，不跟另一页面撞号', async () => {

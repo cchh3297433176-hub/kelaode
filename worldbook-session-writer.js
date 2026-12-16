@@ -10,6 +10,7 @@
 
 import {
     ENTRY_TAG,
+    RESERVED_FIELDS,
     captureTarget,
     freshTag,
     judgeTarget,
@@ -18,9 +19,10 @@ import {
     useTags,
 } from './worldbook-identity.js';
 
-function diskValueOf(target, field) {
+function diskField(target, field) {
     const raw = target?.raw;
-    return raw && Object.hasOwn(raw, field) ? raw[field] : null;
+    const present = !!(raw && Object.hasOwn(raw, field));
+    return { diskValue: present ? raw[field] : null, diskPresent: present };
 }
 
 function groupIntents(intents) {
@@ -47,27 +49,31 @@ function cloneFieldValue(value) {
  */
 export function buildSessionPatch(diskData, batch) {
     const writes = new Map();
+    const keys = new Map();
     const receipts = [];
     const expectedByUid = new Map();
     const index = indexBook(diskData);
     const used = useTags(index);
 
     for (const [uid, intents] of groupIntents(batch.intents)) {
+        // 凭据字段不接受通用 patch：即使手工混进批次，也不产生写字段或回执。
+        const usable = intents.filter(intent => !RESERVED_FIELDS.has(intent.field));
+        if (!usable.length) continue;
         const current = captureTarget(index, uid);
         const push = (intent, extra) => receipts.push({ uid, field: intent.field, ...extra });
 
         if (!current.present) {
-            for (const intent of intents) push(intent, { kind: 'reject', reason: 'missing-target' });
+            for (const intent of usable) push(intent, { kind: 'reject', reason: 'missing-target' });
             continue;
         }
         const expected = batch.originIdentity?.get(uid) || null;
         const relation = judgeTarget(expected, index);
         if (relation !== 'same' && relation !== 'compatible') {
-            for (const intent of intents) {
+            for (const intent of usable) {
                 push(intent, {
                     kind: 'reject',
                     reason: relation,
-                    diskValue: diskValueOf(index.entries.get(uid), intent.field),
+                    ...diskField(index.entries.get(uid), intent.field),
                 });
             }
             continue;
@@ -75,7 +81,7 @@ export function buildSessionPatch(diskData, batch) {
 
         const box = {};
         let wrote = false;
-        for (const intent of intents) {
+        for (const intent of usable) {
             const theirs = index.entries.get(uid).raw[intent.field];
             const mine = intent.value;
             if (sameFieldValue(intent.field, theirs, mine)) {
@@ -99,7 +105,7 @@ export function buildSessionPatch(diskData, batch) {
             push(intent, {
                 kind: 'conflict',
                 value: cloneFieldValue(mine),
-                diskValue: diskValueOf(index.entries.get(uid), intent.field),
+                ...diskField(index.entries.get(uid), intent.field),
             });
         }
 
@@ -117,21 +123,27 @@ export function buildSessionPatch(diskData, batch) {
             expectedByUid.set(uid, { tag, tagged: false, originTag: tag });
         }
         writes.set(uid, box);
+        keys.set(uid, index.entries.get(uid).key);
     }
 
-    return { writes, receipts, expectedByUid };
+    return { writes, keys, receipts, expectedByUid };
 }
 
 /**
  * 把待写字段合并进整本数据。只碰写到的字段，其余条目、扩展块与缺省字段原样保留。
  */
-export function applySessionWrites(diskData, writes) {
+export function applySessionWrites(diskData, writes, keys = null) {
     if (!writes || !writes.size) return diskData;
     const entries = { ...(diskData.entries || {}) };
     for (const [uid, fields] of writes) {
-        const key = String(uid);
-        if (!entries[key]) continue;
-        entries[key] = { ...entries[key], ...fields };
+        const key = keys instanceof Map ? keys.get(uid) : null;
+        const actual = key != null ? String(key) : String(uid);
+        const entry = entries[actual];
+        if (!entry) continue;
+        // 写入前再断言：实际键上那条的 uid 必须还是身份判定的 uid，绝不写到另一个对象上。
+        const actualUid = Number(entry.uid);
+        if (Number.isFinite(actualUid) && actualUid !== Number(uid)) continue;
+        entries[actual] = { ...entry, ...fields };
     }
     return { ...diskData, entries };
 }
@@ -152,9 +164,10 @@ export function verifySessionPatch(diskData, receipts, expectedByUid = null) {
             return { ...receipt, ...base, kind: 'reject', reason: 'missing-after-write' };
         }
         const raw = index.entries.get(uid).raw;
-        const diskValue = Object.hasOwn(raw, receipt.field) ? raw[receipt.field] : null;
+        const diskPresent = Object.hasOwn(raw, receipt.field);
+        const diskValue = diskPresent ? raw[receipt.field] : null;
         if (current.ambiguous) {
-            return { ...receipt, ...base, kind: 'reject', reason: 'ambiguous', diskValue };
+            return { ...receipt, ...base, kind: 'reject', reason: 'ambiguous', diskValue, diskPresent, verified: true };
         }
         const expectation = expectedByUid instanceof Map
             ? expectedByUid.get(uid)
@@ -167,11 +180,13 @@ export function verifySessionPatch(diskData, receipts, expectedByUid = null) {
                 kind: 'reject',
                 reason: current.tag ? 'stale-target' : 'tag-missing',
                 diskValue,
+                diskPresent,
+                verified: true,
             };
         }
         if (sameFieldValue(receipt.field, raw[receipt.field], receipt.value)) {
             return { ...receipt, ...base, kind: 'confirmed' };
         }
-        return { ...receipt, ...base, kind: 'conflict', diskValue };
+        return { ...receipt, ...base, kind: 'conflict', diskValue, diskPresent, verified: true };
     });
 }

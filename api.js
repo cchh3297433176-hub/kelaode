@@ -383,23 +383,29 @@ export const API = {
         const diskEntries = { ...(data.entries || {}) };
         // 与会话写入共用同一套身份规则：按 UID 判一次身份，compatible 首次实际写入时同笔补标。
         const plan = planEntryDiff(before || [], after, data);
+        const appliedUids = [];
         for (const [uid, patch] of plan.patches) {
-            const key = String(uid);
-            diskEntries[key] = { ...(diskEntries[key] || {}), ...structuredClone(patch) };
+            const key = plan.keys.get(uid) ?? String(uid);
+            const target = diskEntries[key];
+            // 实际键上的条目必须仍是身份判定的那个 uid，绝不写到键错位后的另一个对象。
+            if (!target || Number(target.uid) !== Number(uid)) continue;
+            diskEntries[key] = { ...target, ...structuredClone(patch) };
+            appliedUids.push(uid);
         }
         // 本笔实际补上的标记单独带回：旧路径的基线要跟着推进，下一轮才认得出同一目标
         const tags = {};
-        for (const [uid, patch] of plan.patches) {
-            if (patch[ENTRY_TAG]) tags[uid] = patch[ENTRY_TAG];
+        for (const uid of appliedUids) {
+            const patch = plan.patches.get(uid);
+            if (patch?.[ENTRY_TAG]) tags[uid] = patch[ENTRY_TAG];
         }
-        if (!plan.changedUids.length) {
+        if (!appliedUids.length) {
             return { ok: true, changed: 0, changedUids: [], conflicts: plan.conflicts };
         }
         await writeBookChecked(name, { ...data, entries: diskEntries });
         return {
             ok: true,
-            changed: plan.changedUids.length,
-            changedUids: plan.changedUids,
+            changed: appliedUids.length,
+            changedUids: appliedUids,
             conflicts: plan.conflicts,
             tags,
         };

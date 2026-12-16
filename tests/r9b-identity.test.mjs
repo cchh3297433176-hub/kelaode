@@ -25,7 +25,8 @@ const book = (...entries) => ({ entries: Object.fromEntries(entries.map(item => 
 const tagged = (uid, tag, extra = {}) => E(uid, { [ENTRY_TAG]: tag, ...extra });
 
 test('索引：同 uid 的两个实际键记为重复，不折叠成最后一条', () => {
-    const index = indexBook({ entries: { 1: E(1), '01': E(1, { content: 'dup' }) } });
+    // 条目数组里合法缺 uid 时按位置补；重复 uid 仍要明确闭锁。
+    const index = indexEntries([E(1), E(1, { content: 'dup' })]);
     const target = captureTarget(index, 1);
     assert.equal(target.present, true);
     assert.equal(target.ambiguous, true, '重复 uid 必须明确为 ambiguous');
@@ -33,6 +34,12 @@ test('索引：同 uid 的两个实际键记为重复，不折叠成最后一条
 
     const resolved = judgeTarget(captureEntry(E(1)), index);
     assert.equal(resolved, 'ambiguous');
+});
+
+test('索引：别名键（01）不作为可写目标，也不折叠到 uid 1', () => {
+    const index = indexBook({ entries: { '01': E(1) } });
+    assert.equal(captureTarget(index, 1).present, false);
+    assert.equal(index.anomalies.some(item => item.kind === 'key-mismatch'), true);
 });
 
 test('索引：坏标（非字符串/空串以外的非法值）不参与放行', () => {
@@ -47,7 +54,8 @@ test('索引：宿主合法缺 uid 时用实际键，且 uid 与键不一致要�
     assert.equal(captureTarget(missing, 7).snapshot, captureEntry({ content: 'x', uid: 7 }).snapshot);
 
     const mismatch = indexBook({ entries: { 3: { uid: 9, content: 'x' } } });
-    assert.equal(captureTarget(mismatch, 9).ambiguous, true, '键 3 上放着 uid 9，不能当 uid 9 的干净证据');
+    assert.equal(captureTarget(mismatch, 9).present, false, '键 3 上放着 uid 9，不能当 uid 9 的目标');
+    assert.equal(mismatch.anomalies.some(item => item.kind === 'key-mismatch'), true);
 });
 
 test('表只诊断：顶层 kelaodeEntryIds 缺失、残留、相反都不参与判定', () => {

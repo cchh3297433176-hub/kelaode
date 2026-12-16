@@ -1372,6 +1372,8 @@ export const UI = {
         const writeToken = EntryWrites.capture();
         if (!writeToken) return toastr.warning('世界书正在加载，完成后再编辑正文');
         if (writeToken.entries !== STATE.entries) return toastr.warning('列表已切换，请重新打开条目');
+        // 打开这一刻的目标身份证据：保存时即使列表/行被换过，也不能借到新对象的新标记。
+        const targetEvidence = Actions.captureEntryEvidence(entry.uid, writeToken);
 
         const old = document.getElementById('wb-content-popup-overlay');
         if (old) old.remove();
@@ -1417,7 +1419,7 @@ export const UI = {
                 return;
             }
             // 凭据在提交时统一复核；失效就保持弹窗打开、草稿还在
-            const applied = Actions.applyEntryDraft(writeToken, entry.uid, patch);
+            const applied = Actions.applyEntryDraft(writeToken, entry.uid, patch, targetEvidence);
             if (!applied) {
                 toastr.warning('这本世界书已经切换或更新，草稿还在，关闭后重新打开再保存');
                 return;

@@ -150,36 +150,58 @@ export function entrySnapshot(entry, uid = null) {
     return stableStringify(normalized);
 }
 
-function makeTarget(raw, uid, key, { duplicateUid = false } = {}) {
-    const keyNumber = Number(key);
+// 宿主条目的实际键只接受规范十进制（无前导零）。别名键、键/uid 错位都不作为可写目标。
+const CANONICAL_KEY = /^(0|[1-9]\d*)$/;
+
+function parseUid(raw, key) {
+    const keyCanonical = typeof key === 'string' && CANONICAL_KEY.test(key);
+    const keyNumber = keyCanonical ? Number(key) : null;
     const rawUid = raw?.uid;
-    const rawNumber = rawUid === null || rawUid === undefined || rawUid === '' ? NaN : Number(rawUid);
+    const rawHasUid = rawUid !== undefined && rawUid !== null && rawUid !== '';
+    if (!rawHasUid) {
+        return keyNumber === null
+            ? { uid: null, invalidUid: true, keyMismatch: false, keyNumber, fallback: false }
+            : { uid: keyNumber, invalidUid: false, keyMismatch: false, keyNumber, fallback: true };
+    }
+    const numeric = typeof rawUid === 'number' ? rawUid : Number(rawUid);
+    if (!Number.isInteger(numeric) || numeric < 0) {
+        return { uid: null, invalidUid: true, keyMismatch: false, keyNumber, fallback: false };
+    }
+    return {
+        uid: numeric,
+        invalidUid: false,
+        keyMismatch: keyNumber === null || keyNumber !== numeric,
+        keyNumber,
+        fallback: false,
+    };
+}
+
+// 标记占用用的 token：能定位到 uid 的就按 uid 计，解析不出的按实际键计。
+function tagToken(row, key) {
+    return row.uid === null ? `k${key}` : `u${row.uid}`;
+}
+
+function makeTarget(raw, uid, key, { duplicateUid = false } = {}) {
     return {
         uid,
         key: String(key),
         raw,
         tag: entryTagOf(raw),
         badTag: hasBadTag(raw),
-        keyMismatch: Number.isFinite(keyNumber) && Number.isFinite(rawNumber)
-            && keyNumber !== rawNumber,
+        keyMismatch: false,
         duplicateUid,
         snapshot: entrySnapshot(raw, uid),
     };
 }
 
-function finishIndex(entries, anomalies = [], diagnostics = [], table = {}) {
+function finishIndex(entries, anomalies = [], diagnostics = [], table = {}, tagUse = new Map(), collidedUids = new Set()) {
     const byTag = new Map();
-    for (const target of entries.values()) {
-        if (!target.tag) continue;
-        const uids = byTag.get(target.tag) || new Set();
-        uids.add(target.uid);
-        byTag.set(target.tag, uids);
-    }
+    for (const [tag, tokens] of tagUse) byTag.set(tag, new Set(tokens));
     const duplicateUids = new Set();
     for (const target of entries.values()) {
         if (target.duplicateUid) duplicateUids.add(target.uid);
     }
-    return { entries, byTag, duplicateUids, anomalies, diagnostics, table };
+    return { entries, byTag, duplicateUids, collidedUids, anomalies, diagnostics, table };
 }
 
 /** 一次权威快照一个索引。重复 uid 保留第一条并记录异常，不折叠成最后一条。 */
@@ -187,28 +209,40 @@ export function indexBook(data) {
     const entries = new Map();
     const anomalies = [];
     const diagnostics = [];
+    const tagUse = new Map();
+    const collidedUids = new Set();
     const table = readEntryTags(data);
     const source = data?.entries && typeof data.entries === 'object' && !Array.isArray(data.entries)
         ? data.entries
         : {};
+
+    const noteTag = (raw, row, key) => {
+        const tag = entryTagOf(raw);
+        if (!tag) return;
+        const tokens = tagUse.get(tag) || new Set();
+        tokens.add(tagToken(row, key));
+        tagUse.set(tag, tokens);
+    };
 
     for (const [key, raw] of Object.entries(source)) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
             anomalies.push({ kind: 'bad-entry', key });
             continue;
         }
-        const keyNumber = Number(key);
-        const rawUid = raw.uid;
-        const rawNumber = rawUid === null || rawUid === undefined || rawUid === '' ? NaN : Number(rawUid);
-        const uid = Number.isFinite(rawNumber) ? rawNumber : (Number.isFinite(keyNumber) ? keyNumber : null);
-        if (uid === null) {
-            anomalies.push({ kind: 'bad-uid', key });
+        const row = parseUid(raw, key);
+        // 先收集这条行实际占用的标记：即使它本身因键/uid 异常被闭锁，也不能让重复标记漏检。
+        noteTag(raw, row, key);
+        if (row.invalidUid) {
+            anomalies.push({ kind: 'bad-uid', key, uid: raw.uid });
             continue;
         }
-        if (!Number.isFinite(keyNumber) && !Number.isFinite(rawNumber)) {
-            anomalies.push({ kind: 'no-uid', key });
+        if (row.keyMismatch) {
+            anomalies.push({ kind: 'key-mismatch', key, uid: row.uid });
+            // 异常行声称占用同一个 uid：该 uid 的目标不能再当唯一证据。
+            collidedUids.add(row.uid);
             continue;
         }
+        const uid = row.uid;
         const duplicateUid = entries.has(uid);
         if (duplicateUid) {
             anomalies.push({ kind: 'duplicate-uid', uid, key });
@@ -233,7 +267,7 @@ export function indexBook(data) {
         }
     }
 
-    return finishIndex(entries, anomalies, diagnostics, table);
+    return finishIndex(entries, anomalies, diagnostics, table, tagUse, collidedUids);
 }
 
 /**
@@ -243,14 +277,28 @@ export function indexBook(data) {
 export function indexEntries(rows) {
     const entries = new Map();
     const anomalies = [];
+    const tagUse = new Map();
     (Array.isArray(rows) ? rows : []).forEach((raw, position) => {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
             anomalies.push({ kind: 'bad-entry', key: position });
             return;
         }
         const rawUid = raw.uid;
-        const value = rawUid === null || rawUid === undefined || rawUid === '' ? NaN : Number(rawUid);
-        const uid = Number.isFinite(value) ? value : position + 1;
+        const key = rawUid === undefined || rawUid === null || rawUid === ''
+            ? String(position + 1)
+            : String(rawUid);
+        const row = parseUid(raw, key);
+        const tag = entryTagOf(raw);
+        if (tag) {
+            const tokens = tagUse.get(tag) || new Set();
+            tokens.add(tagToken(row, key));
+            tagUse.set(tag, tokens);
+        }
+        if (row.invalidUid || row.keyMismatch) {
+            anomalies.push({ kind: row.invalidUid ? 'bad-uid' : 'key-mismatch', key, uid: raw.uid });
+            return;
+        }
+        const uid = row.uid;
         if (entries.has(uid)) {
             anomalies.push({ kind: 'duplicate-uid', uid, key: position });
             entries.get(uid).duplicateUid = true;
@@ -258,7 +306,7 @@ export function indexEntries(rows) {
         }
         entries.set(uid, makeTarget(raw, uid, uid, {}));
     });
-    return finishIndex(entries, anomalies, [], {});
+    return finishIndex(entries, anomalies, [], {}, tagUse);
 }
 
 export function captureTarget(index, uid) {
@@ -271,7 +319,8 @@ export function captureTarget(index, uid) {
         present: true,
         tag: target.tag,
         tagCount,
-        ambiguous: !!(target.duplicateUid || target.badTag || target.keyMismatch || tagCount > 1),
+        ambiguous: !!(target.duplicateUid || target.badTag || target.keyMismatch
+            || tagCount > 1 || index.collidedUids?.has(key)),
         snapshot: target.snapshot,
         key: target.key,
     };
@@ -305,6 +354,9 @@ export function judgeTarget(expected, index) {
     const current = captureTarget(index, expected.uid);
     if (!current.present) return 'missing-target';
     if (expected.ambiguous || current.ambiguous) return 'ambiguous';
+    if (expected.key != null && current.key != null && String(expected.key) !== String(current.key)) {
+        return 'stale-target';
+    }
     if (expected.tag && current.tag) return expected.tag === current.tag ? 'same' : 'stale-target';
     if (expected.tag || current.tag) return 'stale-target';
     return expected.snapshot === current.snapshot ? 'compatible' : 'needs-relocate';
@@ -333,6 +385,7 @@ export function planEntryDiff(beforeEntries, afterEntries, diskData) {
     const beforeByUid = new Map();
     for (const [uid, target] of originIndex.entries) beforeByUid.set(uid, target.raw);
     const patches = new Map();
+    const keys = new Map();
     const conflicts = [];
     const changedUids = [];
     const expectedByUid = new Map();
@@ -354,7 +407,11 @@ export function planEntryDiff(beforeEntries, afterEntries, diskData) {
 
         const current = captureTarget(currentIndex, uid);
         if (!current.present) {
-            conflicts.push({ uid, fields: [], deleted: true });
+            const anomalous = currentIndex.anomalies.some(item => item.kind === 'key-mismatch'
+                || item.kind === 'bad-uid' || item.uid === uid);
+            conflicts.push(anomalous
+                ? { uid, fields: changed, staleIdentity: true, reason: 'missing-target' }
+                : { uid, fields: [], deleted: true });
             continue;
         }
         const expected = captureTarget(originIndex, uid);
@@ -381,6 +438,7 @@ export function planEntryDiff(beforeEntries, afterEntries, diskData) {
                     used.add(patch[ENTRY_TAG]);
                 }
                 patches.set(uid, patch);
+                keys.set(uid, target.key);
                 changedUids.push(uid);
                 expectedByUid.set(uid, {
                     tag: relation === 'compatible' ? patch[ENTRY_TAG] : expected.tag,
@@ -395,7 +453,7 @@ export function planEntryDiff(beforeEntries, afterEntries, diskData) {
         conflicts.push({ uid, fields: changed, staleIdentity: true, reason: relation });
     }
 
-    return { patches, conflicts, changedUids, expectedByUid };
+    return { patches, keys, conflicts, changedUids, expectedByUid };
 }
 
 // ---------- 兼容旧入口的纯比较（api.js 继续导出同名函数） ----------

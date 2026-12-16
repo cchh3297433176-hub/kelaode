@@ -35,6 +35,7 @@ export const PANEL_FIELDS = ['comment', 'order', 'depth', 'disable', 'constant',
 // 这些拒绝说明目标身份已经不可确定：本批之后的新输入也不能继续自动重试。
 const IDENTITY_REJECTIONS = new Set([
     'stale-target', 'ambiguous', 'needs-relocate', 'missing-target', 'missing-origin',
+    'tag-missing', 'missing-after-write',
 ]);
 
 function cloneEntry(entry) {
@@ -145,7 +146,7 @@ export class BookSession {
         this.origin = new Map();        // uid -> 条目（本轮编辑起点）
         this.originIdentity = new Map();// uid -> 起点身份证据（captureTarget/captureEntry）
         this.identityIndex = null;      // 最近一次权威快照的索引
-        this.displayedTags = new Map(); // uid -> 面板行当前认的条目自身标记
+        this.displayedEvidence = new Map(); // uid -> 真正安装到面板那一行时的不可变身份证据
         this.intents = new Map();       // uid -> Map<field, {seq, uid, field, value, originValue}>
         this.confirmed = new Map();     // uid -> Map<field, {value, seq}>
 
@@ -202,8 +203,6 @@ export class BookSession {
             next.set(target.uid, entry);
             const previous = this.observed.get(target.uid);
             if (!previous || this.panelEntryDiffers(previous, entry)) this.panelSync.add(target.uid);
-            // 面板行当前认的标记只由已验证的权威快照或本批确认推进，不从旧表倒推
-            this.displayedTags.set(target.uid, target.tag);
         }
         this.observed = next;
         this.identityIndex = index;
@@ -236,6 +235,48 @@ export class BookSession {
     /** 整表重绘之后，面板本来就等于派生视图，不需要再逐条同步。 */
     clearAllPanelSync() {
         this.panelSync.clear();
+    }
+
+    /**
+     * 列表真正安装到面板时，为每一行绑定不可变身份证据：uid、实际键、当时自有标记及唯一性、
+     * 无标原始快照。observe 只更新观测索引，绝不把最新 tag 灌回旧行；只有本批已核实的补标
+     * 可以沿同一行推进（confirmDisplayedTag）。会话被回收后用面板列表 seed 时没有这份证据，
+     * 起点退回单条本地证据，保持 A 的展示起点语义。
+     */
+    installPanelRows(entries, index = this.identityIndex) {
+        if (!Array.isArray(entries)) return;
+        const next = new Map();
+        for (const entry of entries) {
+            if (!entry || !Number.isFinite(Number(entry.uid))) continue;
+            const uid = Number(entry.uid);
+            const local = captureEntry(entry);
+            if (!local.present) continue;
+            const current = index ? captureTarget(index, uid) : null;
+            const tag = local.tag;
+            const tagCount = tag ? (current && current.tag === tag ? current.tagCount : 1) : 0;
+            next.set(uid, {
+                uid,
+                key: current?.key ?? local.key,
+                tag,
+                tagCount,
+                ambiguous: !!(local.ambiguous || tagCount > 1),
+                snapshot: local.snapshot,
+            });
+        }
+        this.displayedEvidence = next;
+    }
+
+    /**
+     * 差量同步真的把新值写进了这一行的控件：这一行现在展示的内容就是新快照。
+     * 只更新展示内容，不把 observed 的标记灌进行身份；标记仍只由安装或本批确认推进。
+     */
+    noteDisplayedEntry(uid, entry) {
+        const key = Number(uid);
+        const row = this.displayedEvidence.get(key);
+        if (!row || !entry) return;
+        const local = captureEntry(entry);
+        if (!local.present) return;
+        row.snapshot = local.snapshot;
     }
 
     // 只比对会影响行内控件的字段；标量走 === 快路径，数组/对象才退到序列化比较
@@ -320,7 +361,7 @@ export class BookSession {
      * 新一轮编辑的起点：只有这个 uid 没有未结意图时才重建，取用户此刻看到的
      * 最新已接受值。同一轮里在途续写不重算，B 在途时输入的 C 仍以本轮起点比较。
      */
-    prepareOrigin(uid, originEntry = null) {
+    prepareOrigin(uid, originEntry = null, targetEvidence = null) {
         const key = Number(uid);
         const pending = this.intents.get(key);
         if (pending && pending.size) return this.origin.get(key) || null;
@@ -334,23 +375,33 @@ export class BookSession {
             entry = view;
             this.origin.set(key, view);
         }
-        // 身份证据在用户动手这一刻冻结：标记与当时唯一性取自已接受快照，
-        // 整条持久内容取用户实际看到的这一行（面板可能只同步了部分字段）。
-        this.originIdentity.set(key, this.identityForOrigin(key, entry));
+        // 身份证据在用户动手这一刻冻结：标记与当时唯一性取「面板真正安装这一行时」的证据，
+        // 不从最新 observed 借标；字段起点仍取用户实际看到的这一行。
+        this.originIdentity.set(key, targetEvidence
+            ? {
+                ...targetEvidence,
+                uid: key,
+                present: true,
+                ambiguous: !!targetEvidence.ambiguous,
+                snapshot: targetEvidence.snapshot ?? captureEntry(entry).snapshot,
+            }
+            : this.identityForOrigin(key, entry));
         return entry;
     }
 
     identityForOrigin(uid, entry) {
         const local = captureEntry(entry);
-        const known = this.identityIndex ? captureTarget(this.identityIndex, uid) : null;
-        if (!known || !known.present) return local;
-        const evidence = { ...known, snapshot: local.snapshot };
-        if (local.tag && known.tag && local.tag !== known.tag) evidence.ambiguous = true;
-        if (local.tag && !known.tag) {
-            evidence.tag = local.tag;
-            evidence.tagCount = 1;
-        }
-        return evidence;
+        const row = this.displayedEvidence.get(Number(uid));
+        if (!row) return local;
+        return {
+            uid: Number(uid),
+            present: true,
+            tag: row.tag,
+            tagCount: row.tagCount,
+            ambiguous: !!(row.ambiguous || local.ambiguous),
+            snapshot: row.snapshot,
+            key: row.key,
+        };
     }
 
     originOf(uid) {
@@ -378,14 +429,14 @@ export class BookSession {
      * 记录一次字段编辑。同一 (uid, field) 只有一条意图：更新值与序号。
      * 起点只在「这次是这个字段的第一笔」时确定：同一字段续写沿用本轮起点。
      */
-    setIntent(uid, field, value, { originValue = undefined, originPresent = false, originEntry = null } = {}) {
+    setIntent(uid, field, value, { originValue = undefined, originPresent = false, originEntry = null, targetEvidence = null } = {}) {
         uid = Number(uid);
         // uid 与身份标记是凭据，不是用户字段：混在普通 patch 里也一律不接。
         if (RESERVED_FIELDS.has(field)) return 0;
         const fields = this.intents.get(uid) || new Map();
         const existing = fields.get(field);
         if (!existing) {
-            this.prepareOrigin(uid, originEntry);
+            this.prepareOrigin(uid, originEntry, targetEvidence);
             // 起点取「这个字段第一次编辑时控件实际展示的值」：面板可能还没来得及把
             // 外部已落盘的 X 显示出来，那时 observed 已经是 X，但用户看到的是 A。
             if (originPresent || originEntry) {
@@ -511,12 +562,16 @@ export class BookSession {
      * 更新的输入保留，并把它的比较起点推进到本次确认值。
      * 冲突/拒绝也只结算本批的意图：发送之后又改的那一笔留到下一轮按新磁盘值判断。
      */
-    applyReceipts(batch, receipts) {
+    applyReceipts(batch, receipts, { data = null } = {}) {
         if (this.state === 'orphan') return { pending: 0 };
         this.writeGen += 1;
         if (this.batch === batch) this.batch = null;
         this.failures = 0;
         this.retryAt = 0;
+        const diskIndex = data ? indexBook(data) : null;
+        // 身份拒绝先按 UID 汇总：同一 UID 的所有旧目标意图（包括发送之后才输入的更高 seq）
+        // 一次隔离进草稿，避免「旧字段已被较新输入替换」时漏掉隔离、下一轮又自动重发。
+        this.isolateIdentityRejections(batch, receipts || [], diskIndex);
         for (const receipt of receipts || []) {
             const uid = Number(receipt.uid);
             const current = this.getIntent(uid, receipt.field);
@@ -552,9 +607,9 @@ export class BookSession {
                     incarnation: this.incarnation,
                     uid,
                     field: receipt.field,
+                    seq: current?.seq ?? null,
                     local: current ? cloneValue(current.value) : cloneValue(receipt.value),
-                    disk: Object.hasOwn(receipt, 'diskValue') ? cloneValue(receipt.diskValue) : null,
-                    origin: current ? cloneValue(current.originValue) : null,
+                    ...this.draftEvidence(batch, diskIndex, uid, receipt.field, receipt),
                     reason: 'conflict',
                 });
                 if (current) this.deleteIntent(uid, receipt.field);
@@ -571,17 +626,12 @@ export class BookSession {
                     incarnation: this.incarnation,
                     uid,
                     field: receipt.field,
+                    seq: intent.seq,
                     local: cloneValue(intent.value),
-                    disk: Object.hasOwn(receipt, 'diskValue') ? cloneValue(receipt.diskValue) : null,
-                    origin: cloneValue(intent.originValue),
+                    ...this.draftEvidence(batch, diskIndex, uid, receipt.field, receipt),
                     reason: receipt.reason || 'rejected',
                 });
                 fields.delete(receipt.field);
-                // 身份不再可用时，同一 UID 发送之后才输入的余稿也不能继续自动重试：
-                // 隔离进冲突箱，等用户看完磁盘再决定，不能落到不确定的新目标上。
-                if (IDENTITY_REJECTIONS.has(receipt.reason)) {
-                    this.isolateRemainingIntents(uid, batch.toSeq, `${receipt.reason}-isolated`);
-                }
                 if (!fields.size) this.intents.delete(uid);
             }
         }
@@ -596,6 +646,40 @@ export class BookSession {
         return { pending: this.intentCount() };
     }
 
+    /** 草稿的最小取证：原值存在性、磁盘存在性、原身份标记，缺失与 null 分开记录。 */
+    draftEvidence(batch, diskIndex, uid, field, receipt = null) {
+        const originEntry = batch.origin?.get(Number(uid)) || null;
+        const originPresent = !!(originEntry && Object.hasOwn(originEntry, field));
+        const expectedTag = batch.originIdentity?.get(Number(uid))?.tag || '';
+        const target = diskIndex?.entries?.get(Number(uid)) || null;
+        const raw = target?.raw || null;
+        let diskPresent = false;
+        let diskValue = null;
+        const useReceiptEvidence = !!(receipt
+            && (receipt.kind === 'conflict' || receipt.verified === true)
+            && Object.hasOwn(receipt, 'diskPresent'));
+        if (useReceiptEvidence) {
+            // 已核对的回执与 A3 冻结 conflict 自带当时证据，不能被恢复时读到的新盘面盖掉。
+            // 计划期 reject 没有 verified 标记：恢复时以最新盘面为准（可能已经不是那条）。
+            diskPresent = !!receipt.diskPresent;
+            diskValue = diskPresent ? (receipt.diskValue ?? null) : null;
+        } else if (raw) {
+            diskPresent = Object.hasOwn(raw, field);
+            diskValue = diskPresent ? raw[field] : null;
+        } else if (receipt && Object.hasOwn(receipt, 'diskValue')) {
+            // 手工构造的旧回执只有 diskValue：按存在处理，缺失与 null 无法再区分。
+            diskPresent = true;
+            diskValue = receipt.diskValue ?? null;
+        }
+        return {
+            disk: cloneValue(diskValue),
+            diskPresent,
+            origin: originPresent ? cloneValue(originEntry[field]) : null,
+            originPresent,
+            expectedTag,
+        };
+    }
+
     /**
      * 本批验证通过的补标：只允许沿着同一 uid 的已验证行推进。
      * 起点证据、索引与面板行标记同步前进，下一笔仍认这个新标，不会误判 stale。
@@ -603,10 +687,23 @@ export class BookSession {
     confirmDisplayedTag(uid, tag) {
         if (!tag) return;
         const key = Number(uid);
-        this.displayedTags.set(key, tag);
+        const row = this.displayedEvidence.get(key) || {
+            uid: key,
+            key: String(key),
+            tag: '',
+            tagCount: 0,
+            ambiguous: false,
+            snapshot: null,
+        };
         const target = this.identityIndex?.entries?.get(key);
+        // 只沿同一行推进：已有别的标记说明这一行已经被换过，不覆盖它。
+        if (row.tag && row.tag !== tag) return;
+        if (target && target.tag && target.tag !== tag) return;
+        row.tag = tag;
+        row.tagCount = 1;
+        row.ambiguous = false;
+        this.displayedEvidence.set(key, row);
         if (target) {
-            if (target.tag && target.tag !== tag) return;   // 别的行已经被换过标，不能借过来
             target.tag = tag;
             target.badTag = false;
             this.identityIndex.byTag.set(tag, new Set([key]));
@@ -619,25 +716,43 @@ export class BookSession {
         }
     }
 
-    /** 身份失效后，发送之后才产生的意图隔离成草稿，停止自动重试。 */
-    isolateRemainingIntents(uid, toSeq, reason) {
-        const fields = this.intents.get(Number(uid));
-        if (!fields) return;
-        for (const [field, intent] of [...fields]) {
-            if (intent.seq <= toSeq) continue;
-            this.conflicts.add({
-                book: this.book,
-                incarnation: this.incarnation,
-                uid: Number(uid),
-                field,
-                local: cloneValue(intent.value),
-                disk: null,
-                origin: cloneValue(intent.originValue),
-                reason,
-            });
-            fields.delete(field);
+    /**
+     * 身份拒绝后按 UID 一次隔离：旧目标已不可信，本批字段与发送之后才输入的更高 seq
+     * 都进草稿，停止自动重试。逐字段取证一次，避免同一字段重复入箱。
+     */
+    isolateIdentityRejections(batch, receipts, diskIndex) {
+        const byUid = new Map();
+        for (const receipt of receipts) {
+            if (receipt.kind !== 'reject' || !IDENTITY_REJECTIONS.has(receipt.reason)) continue;
+            const uid = Number(receipt.uid);
+            let info = byUid.get(uid);
+            if (!info) { info = { reason: receipt.reason, fields: new Map() }; byUid.set(uid, info); }
+            if (!info.fields.has(receipt.field)) {
+                info.fields.set(receipt.field, receipt);
+            }
         }
-        if (!fields.size) this.intents.delete(Number(uid));
+        for (const [uid, info] of byUid) {
+            const fields = this.intents.get(uid);
+            if (!fields) continue;
+            for (const [field, intent] of [...fields]) {
+                // 冻结回执只对它当时包含的意图（seq <= toSeq）有效；发送之后才输入的续写
+                // 没有当时的证据，恢复时必须按最新盘面取证，不能把旧值写成它的磁盘值。
+                const frozen = intent.seq <= batch.toSeq ? (info.fields.get(field) || null) : null;
+                const evidenceReceipt = frozen ? { ...frozen, verified: true } : null;
+                this.conflicts.add({
+                    book: this.book,
+                    incarnation: this.incarnation,
+                    uid,
+                    field,
+                    seq: intent.seq,
+                    local: cloneValue(intent.value),
+                    ...this.draftEvidence(batch, diskIndex, uid, field, evidenceReceipt),
+                    reason: frozen?.reason || info.reason,
+                });
+                fields.delete(field);
+            }
+            if (!fields.size) this.intents.delete(uid);
+        }
     }
 
     /**
@@ -719,11 +834,13 @@ export class BookSession {
             const actual = normField(receipt.field, rawEntry[receipt.field]);
             if (expectedTag && current.tag !== expectedTag) {
                 // 发送值在、标记却缺失/异标/重复：不能确认旧目标，保稿拒绝，不自动重发。
-                // 只有「整条仍是起点原值且没有该标」才允许判 not-written 交给 A 的重试。
+                // 首次补标批次的例外：本批预期的新标没出现，且整条仍是起点原值且没有该标，
+                // 才允许判 not-written 交给 A 的重试。原来有标却丢标不能享受这个例外。
+                const firstTagging = !!(expectation?.tagged && !expectation.originTag);
                 const originEntry = pending.origin?.get(uid);
                 const originSnapshot = originEntry ? captureEntry(originEntry).snapshot : null;
-                const untouched = !current.tag && originSnapshot && current.snapshot === originSnapshot
-                    && !sameValue(actual, sentNorm);
+                const untouched = firstTagging && !current.tag && originSnapshot
+                    && current.snapshot === originSnapshot && !sameValue(actual, sentNorm);
                 receipts.push(untouched
                     ? { ...base, kind: 'not-written', value: sent }
                     : { ...base, kind: 'reject', reason: current.tag ? 'stale-target' : 'tag-missing', diskValue });
@@ -735,10 +852,9 @@ export class BookSession {
                 const originEntry = pending.origin?.get(uid);
                 const originSnapshot = originEntry ? captureEntry(originEntry).snapshot : null;
                 const untouched = !current.tag && originSnapshot && current.snapshot === originSnapshot;
-                const oldValue = intent ? intent.originValue : undefined;
                 if (untouched && !sameValue(actual, sentNorm)) {
                     receipts.push({ ...base, kind: 'not-written', value: sent });
-                } else if (sameValue(actual, sentNorm) || sameValue(actual, normField(receipt.field, oldValue))) {
+                } else if (sameValue(actual, sentNorm)) {
                     receipts.push({ ...base, kind: 'confirmed', value: sent });
                 } else {
                     receipts.push({ ...base, kind: 'conflict', value: sent, diskValue });
@@ -747,12 +863,16 @@ export class BookSession {
             }
             if (sameValue(actual, sentNorm)) {
                 receipts.push({ ...base, kind: 'confirmed', value: sent });
+            } else if (!expectation?.tagged && intent
+                && sameValue(actual, normField(receipt.field, intent.originValue))) {
+                // 同一可信旧标下磁盘仍是原值：这一笔确实没落盘，交给 A 的重试。
+                receipts.push({ ...base, kind: 'not-written', value: sent });
             } else {
                 receipts.push({ ...base, kind: 'conflict', value: sent, diskValue });
             }
         }
         const beforeConflicts = this.conflicts.size();
-        this.applyReceipts(pending.batch, receipts);
+        this.applyReceipts(pending.batch, receipts, { data: diskData });
         const addedConflicts = this.conflicts.size() - beforeConflicts;
         this.unverifiedBatch = null;
         this.unverifiedReason = null;
@@ -769,15 +889,22 @@ export class BookSession {
     invalidate(reason = 'orphan', { draftReason = null } = {}) {
         if (this.state === 'orphan') return;
         for (const [uid, fields] of this.intents) {
+            const originEntry = this.origin.get(uid) || null;
+            const expectedTag = this.originIdentity.get(uid)?.tag || '';
             for (const [field, intent] of fields) {
+                const originPresent = !!(originEntry && Object.hasOwn(originEntry, field));
                 this.conflicts.add({
                     book: this.book,
                     incarnation: this.incarnation,
                     uid,
                     field,
+                    seq: intent.seq,
                     local: cloneValue(intent.value),
                     disk: null,
-                    origin: cloneValue(intent.originValue),
+                    diskPresent: false,
+                    origin: originPresent ? cloneValue(originEntry[field]) : null,
+                    originPresent,
+                    expectedTag,
                     reason: draftReason || 'orphan',
                 });
             }
@@ -786,7 +913,7 @@ export class BookSession {
         this.origin.clear();
         this.originIdentity.clear();
         this.identityIndex = null;
-        this.displayedTags.clear();
+        this.displayedEvidence.clear();
         this.confirmed.clear();
         this.observed.clear();
         this.accepted = null;

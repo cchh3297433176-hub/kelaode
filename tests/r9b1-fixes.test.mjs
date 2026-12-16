@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSessionHarness, entry, tick } from './session-harness.mjs';
 import { BookSession } from '../worldbook-session.js';
-import { buildSessionPatch } from '../worldbook-session-writer.js';
+import { applySessionWrites, buildSessionPatch } from '../worldbook-session-writer.js';
 
 const tagged = (uid, content, tag, extra = {}) => entry(uid, content, { kelaodeEntryId: tag, ...extra });
 
@@ -135,6 +135,22 @@ test('B1.1-1e 旧弹窗提交时目标换标：保留弹窗草稿、不写', asy
     assert.equal(a.conflictsState().filter(item => Number(item.uid) === 1).length, 2);
 });
 
+test('B1.1-1f 弹窗打开时冻结的证据，提交时仍按打开目标判定', async () => {
+    const { h, a, save } = await open([entry(1, 'old'), entry(2, 'two')]);
+    const token = h.EntryWrites.capture();
+    const evidence = a.captureEntryEvidence(1, token);
+    assert.equal(evidence.tag, '');
+    h.setDiskEntry('A', 1, { content: 'REPLACED', kelaodeEntryId: 'X' });
+    a.updateEntry(2, item => { item.order = 20; });
+    await save();
+    const posts = h.posts.length;
+
+    assert.equal(a.applyEntryDraft(token, 1, { content: 'POPUP' }, evidence), true);
+    await save();
+    assert.equal(h.posts.length, posts);
+    assert.equal(h.byUid('A', 1).content, 'REPLACED');
+});
+
 // ---------------- 2 · 身份拒绝后的高 seq 草稿隔离 ----------------
 
 test('B1.1-2a 核对已读到换标 X 后，同字段更高 seq 不能自动重发', async () => {
@@ -218,6 +234,19 @@ test('B1.1-2c 核对时目标缺条：order 与后续 comment 都隔离', async 
     assert.equal(h.posts.length, 1);
 });
 
+test('B1.1-2d 锁内预读就判身份失效：不 POST、不自动重试、草稿保留', async () => {
+    const { h, a, save, drafts } = await open([tagged(1, 'one', 'T', { order: 0 }), entry(2, 'two')]);
+    h.setDiskEntry('A', 1, { kelaodeEntryId: 'X', order: 0 });
+    a.updateEntry(1, item => { item.order = 42; });
+    await save();
+    assert.equal(h.posts.length, 0, '锁内预读身份失效就不该发 POST');
+    assert.equal(a.conflictsState().find(item => Number(item.uid) === 1)?.reason, 'stale-target');
+    await tick(1800);
+    assert.equal(h.posts.length, 0);
+    assert.equal(a.sessionFor('A').intentCount(), 0);
+    assert.equal(drafts().filter(item => Number(item.uid) === 1).length, 1);
+});
+
 // ---------------- 3 · 判定对象与实际写入键必须一致 ----------------
 
 test('B1.1-3a 条目挪到 "01"、键 "1" 放 uid3：不能把 UID1 写到 uid3 上', async () => {
@@ -271,7 +300,7 @@ test('B1.1-3d 同一批里合法 UID 仍可写，异常 UID 拒写', async () =>
     h.nativeWrite('A', {
         entries: {
             '1': { uid: 'oops', key: ['k'], comment: 'one', content: 'one', order: 0, kelaodeEntryId: 'T' },
-            '2': { uid: 2, key: ['k'], comment: 'two', content: 'two', order: 0 },
+            '2': { uid: 2, key: [], comment: 'two', content: 'two', order: 0 },
         },
     });
     a.updateEntry(1, item => { item.order = 42; });
@@ -290,6 +319,15 @@ test('B1.1-3e 写入器使用受检实际键，不按 String(uid) 重新寻址',
     const batch = s.beginBatch();
     const plan = buildSessionPatch({ entries: { '2': { uid: 2, content: 'two', order: 0 } } }, batch);
     assert.equal(plan.keys.get(2), '2');
+});
+
+test('B1.1-3f applySessionWrites 拒绝把字段写到实际键上的另一个 uid', () => {
+    const disk = { entries: { '1': { uid: 3, order: 0 } } };
+    const writes = new Map([[1, { order: 42 }]]);
+    const keys = new Map([[1, '1']]);
+    const next = applySessionWrites(disk, writes, keys);
+    assert.equal(next.entries['1'].uid, 3);
+    assert.equal(next.entries['1'].order, 0, '不能写到 uid3 上');
 });
 
 // ---------------- 4 · 唯一旧标下，断线未落盘应判 not-written ----------------
@@ -388,5 +426,21 @@ test('B1.1-5c 冲突草稿带 seq、原值存在性与磁盘存在性，缺失/ 
 
     const roundtrip = JSON.parse(JSON.stringify(s2.conflicts.list()));
     assert.equal(roundtrip[0].originPresent, true);
+    assert.equal(roundtrip[0].diskPresent, false);
+});
+
+test('B1.1-5d 会话作废时草稿也带 seq、原身份依据与字段存在性', () => {
+    const s = new BookSession('A');
+    s.observe({ entries: { '1': { uid: 1, content: 'one', comment: 'c', order: 0 } } }, s.beginRead());
+    s.setIntent(1, 'selective', true, { originPresent: false });
+    s.invalidate('orphan', { draftReason: 'book-deleted' });
+    const draft = s.conflicts.list().at(-1);
+    assert.equal(typeof draft.seq, 'number');
+    assert.equal(draft.originPresent, false);
+    assert.equal(draft.diskPresent, false);
+    assert.equal(draft.expectedTag, '');
+    assert.equal(draft.reason, 'book-deleted');
+    const roundtrip = JSON.parse(JSON.stringify(s.conflicts.list()));
+    assert.equal(roundtrip[0].originPresent, false);
     assert.equal(roundtrip[0].diskPresent, false);
 });
