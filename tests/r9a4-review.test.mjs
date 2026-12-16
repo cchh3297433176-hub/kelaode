@@ -1,12 +1,15 @@
 // R9-A4：序白复审给的四个失败用例（already + write，tagged × lost）。
+// B1 起 tagged 组使用条目自身真实标记；双无标整条变化则按新规范拒绝，单独列出。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSessionHarness, entry } from './session-harness.mjs';
 
-for (const tagged of [false, true]) for (const lost of [true, false]) {
-    test('already + write ' + JSON.stringify({ tagged, lost }), async () => {
+const tagged = (uid, content, tag) => entry(uid, content, { kelaodeEntryId: tag });
+
+for (const lost of [true, false]) {
+    test('already + write 同标 ' + JSON.stringify({ lost }), async () => {
         const h = createSessionHarness(), a = h.Actions;
-        h.seed('A', [entry(1, 'A'), entry(2, 'two')], tagged ? { kelaodeEntryIds: { 1: 't1', 2: 't2' } } : {});
+        h.seed('A', [tagged(1, 'A', 't1'), tagged(2, 'two', 't2')]);
         h.seed('B', [entry(1, 'other')]); await h.loadNow('A');
         assert.equal(a.engineName(), 'session');
         const s = a.sessionFor('A');
@@ -33,3 +36,19 @@ for (const tagged of [false, true]) for (const lost of [true, false]) {
         check(); await h.loadNow('A'); check();
     });
 }
+
+test('already + write 双无标：整 UID 拒绝，already 也不能单独确认', async () => {
+    const h = createSessionHarness(), a = h.Actions;
+    h.seed('A', [entry(1, 'A'), entry(2, 'two')]);
+    h.seed('B', [entry(1, 'other')]); await h.loadNow('A');
+    const s = a.sessionFor('A');
+    h.setDiskEntry('A', 1, { comment: 'B' });
+    a.updateEntry(1, e => e.comment = 'B');
+    a.updateEntry(2, e => e.order = 42);
+    await a.flushPendingSave({ waitForInflight: true });
+
+    assert.deepEqual([s.state, h.posts.length, h.notifications.length,
+        h.byUid('A', 1).comment, h.byUid('A', 2).order,
+        a.conflictsState().filter(item => Number(item.uid) === 1).length],
+        ['clean', 1, 1, 'B', 42, 1]);
+});

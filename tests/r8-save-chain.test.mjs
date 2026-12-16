@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { createActionsHarness, entry, tick, loadNow } from './actions-harness.mjs';
+import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags } from '../worldbook-identity.js';
 
 // R8：
 // 1) 首笔保存成功之后必须推进基线，在途期间的新编辑要按「已确认的内容」重放：
@@ -120,6 +121,7 @@ function loadApi(disk) {
     const source = readFileSync('api.js', 'utf8').replace(/^import .+;\n/gm, '').replace(/^export /gm, '');
     const sample = {
         console, structuredClone: v => structuredClone(v),
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags,
         getContext: () => ({ getRequestHeaders: () => ({}), loadWorldInfo: async () => null, characters: [], characterId: 0 }),
         getCharaFilename: () => 'a.png', world_info: { charLore: [] }, world_names: Object.keys(disk), selected_world_info: [],
         CONFIG: {}, STATE: {}, logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -162,16 +164,30 @@ test('API：新条目复用同一 uid 后，五个字段都不能被旧列表写
     }
 });
 
-test('API：同一条被外部改了正文、旧页改 order，两个改动都要留下', async () => {
-    const disk = { A: { entries: { 2: { ...baseEntry(), content: '外部新正文' } } } };
+test('API：同标被外部改了正文、旧页改 order，两个改动都要留下', async () => {
+    const disk = { A: { entries: { 2: { ...baseEntry(), content: '外部新正文', kelaodeEntryId: 'T' } } } };
     const sample = loadApi(disk);
-    const before = [baseEntry()];
-    const after = [{ ...baseEntry(), order: 42 }];          // 只改 order
+    const before = [{ ...baseEntry(), kelaodeEntryId: 'T' }];
+    const after = [{ ...before[0], order: 42 }];            // 只改 order
     const result = await sample.__api.saveEntryDiff('A', before, after);
 
     assert.equal(result.changed, 1, '非重叠字段照常合并');
     assert.equal(disk.A.entries['2'].order, 42, '旧页的 order 要落盘');
     assert.equal(disk.A.entries['2'].content, '外部新正文', '外部改的正文要保住');
+    assert.equal(disk.A.entries['2'].kelaodeEntryId, 'T', '同标不重打标记');
+});
+
+test('API：双无标时外部改了正文、旧页改 order → 整 UID 拒绝（B1 反例）', async () => {
+    const disk = { A: { entries: { 2: { ...baseEntry(), content: '外部新正文' } } } };
+    const sample = loadApi(disk);
+    const before = [baseEntry()];
+    const after = [{ ...baseEntry(), order: 42 }];
+    const result = await sample.__api.saveEntryDiff('A', before, after);
+
+    assert.equal(result.changed, 0);
+    assert.equal(disk.A.entries['2'].order, 2, 'order 不能写');
+    assert.equal(disk.A.entries['2'].content, '外部新正文');
+    assert.equal(result.conflicts[0].reason, 'needs-relocate');
 });
 
 test('API：新建 / 复制会登记新代次，删除会清掉对应登记', async () => {

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
+import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags } from '../worldbook-identity.js';
 
 // api.js 的写盘语义（R6）：
 // 读基准 = 磁盘上的当前内容；只三方合并改动过的字段；增删按磁盘 uid 排；
@@ -17,6 +18,7 @@ function makeApi(diskInit = {}) {
     const writes = [];
     const sample = {
         console, structuredClone: value => structuredClone(value),
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags,
         getContext: () => ({
             getRequestHeaders: () => ({}),
             loadWorldInfo: async name => (name in disk ? clone(disk[name]) : null),
@@ -66,7 +68,11 @@ test('跨页面：另一页改过的字段和新增条目都保住，只写自�
     const after = [{ ...E(1, 'A1-edit') }, E(2, 'A2')];
 
     const result = await api.saveEntryDiff('A', before, after);
-    assert.equal(JSON.stringify(result), JSON.stringify({ ok: true, changed: 1, changedUids: [1], conflicts: [] }));
+    assert.equal(result.ok, true);
+    assert.equal(result.changed, 1);
+    assert.deepEqual(result.changedUids, [1]);
+    assert.deepEqual(result.conflicts, []);
+    assert.equal(typeof result.tags['1'], 'string', '同一笔带回本页补的标记');
     assert.equal(disk.A.entries['1'].comment, 'A1-edit');
     assert.equal(disk.A.entries['2'].comment, 'A2-page2', '另一页面的修改不被抹掉');
     assert.ok(disk.A.entries['3'], '另一页面新增的条目不被抹掉');
@@ -81,7 +87,9 @@ test('两边都改同一个字段：保留磁盘版本并报冲突，不静默�
     const result = await api.saveEntryDiff('A', before, after);
     assert.equal(result.ok, true);
     assert.equal(result.changed, 0);
-    assert.equal(JSON.stringify(result.conflicts), JSON.stringify([{ uid: 1, fields: ['comment'] }]));
+    assert.equal(JSON.stringify(result.conflicts), JSON.stringify([{
+        uid: 1, fields: ['comment'], staleIdentity: true, reason: 'needs-relocate',
+    }]));
     assert.equal(disk.A.entries['1'].comment, 'A1-page2');
 });
 
@@ -131,4 +139,3 @@ test('书已经不在了就不再写（删书后迟到的保存不建回）', as
     assert.equal(writes.length, 0);
     assert.equal((await api.saveEntryDiff('GONE', [], [E(1, 'x')])).ok, false);
 });
-

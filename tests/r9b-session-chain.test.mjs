@@ -63,7 +63,7 @@ for (const mode of ['无标', '仅旧表']) {
         const draft = drafts(h).find(item => Number(item.uid) === 1);
         assert.equal(draft?.local, 42, '本地 42 必须留在草稿里');
         assert.equal(draft?.reason, 'needs-relocate');
-        assert.equal(h.Actions.hasPendingSave(), true, '草稿还在，不能静默丢');
+        assert.equal(drafts(h).length, 1, '草稿留在冲突箱，不静默丢');
     });
 }
 
@@ -219,6 +219,7 @@ test('B1 门禁：重复解除后重试能写，且沿用原标', async () => {
     assert.equal(h.posts.length, 0);
 
     setOwnTag(h, 'A', 2, null);          // 重复解除
+    await h.loadNow('A');                 // 用户刷新看到唯一标记后再重试
     edit('order', 42);                    // 用户重试
     await save();
     assert.equal(h.posts.length, 1);

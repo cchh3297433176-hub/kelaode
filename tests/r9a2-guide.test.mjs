@@ -8,7 +8,11 @@ import { createSessionHarness, entry } from './session-harness.mjs';
 async function open(tag = false) {
     const h = createSessionHarness(), a = h.Actions;
     assert.equal(a.engineName(), 'session');
-    h.seed('A', [entry(1, 'A'), entry(2, 'A2')], tag ? { kelaodeEntryIds: { 1: 'tag1', 2: 'tag2' } } : {});
+    // tagged 组用条目自身的真实标记；仅顶层表不再参与身份。
+    h.seed('A', [
+        entry(1, 'A', tag ? { kelaodeEntryId: 'tag1' } : {}),
+        entry(2, 'A2', tag ? { kelaodeEntryId: 'tag2' } : {}),
+    ]);
     h.seed('B', [entry(1, 'B1')]);
     await h.loadNow('A');
     const edit = (v, id = 1, k = 'comment') => a.updateEntry(id, e => e[k] = v);

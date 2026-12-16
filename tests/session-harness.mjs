@@ -3,6 +3,11 @@ import { readFile } from 'node:fs/promises';
 import { EntryWrites } from '../worldbook-write-guard.js';
 import { PANEL_FIELDS, SessionStore, entriesFromBookData, normField } from '../worldbook-session.js';
 import { applySessionWrites, buildSessionPatch, verifySessionPatch } from '../worldbook-session-writer.js';
+import {
+    ENTRY_TAG,
+    ENTRY_TAGS_KEY,
+    entryFingerprint,
+} from '../worldbook-identity.js';
 
 // 会话引擎（默认路径）的集成 harness：
 // 直接跑真实的 actions.js + worldbook-session.js + worldbook-session-writer.js，
@@ -23,33 +28,6 @@ function deferred() {
     let resolve;
     const promise = new Promise(r => { resolve = r; });
     return { promise, resolve };
-}
-
-const stable = value => {
-    if (value === null || typeof value !== 'object') return JSON.stringify(value);
-    if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
-    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
-};
-const entryIdentity = item => stable({ key: item?.key ?? [], comment: item?.comment ?? '', content: item?.content ?? '' });
-const entryFingerprint = item => stable({
-    tag: item?.kelaodeEntryId ?? '',
-    key: item?.key ?? [],
-    comment: item?.comment ?? '',
-    content: item?.content ?? '',
-});
-const readEntryTags = data => (data?.kelaodeEntryIds && typeof data.kelaodeEntryIds === 'object' ? data.kelaodeEntryIds : {});
-const FLAG_FIELDS = new Set([
-    'disable', 'constant', 'selective', 'excludeRecursion', 'preventRecursion',
-    'delayUntilRecursion', 'useProbability', 'vectorized', 'addMemo',
-    'caseSensitive', 'matchWholeWords', 'useGroupScoring',
-]);
-function compareEntry(diskEntry, baseEntry, diskTag) {
-    const tagOf = item => (typeof item?.kelaodeEntryId === 'string' && item.kelaodeEntryId ? item.kelaodeEntryId : '');
-    const baseTag = tagOf(baseEntry);
-    const currentTag = diskTag || '';
-    if (currentTag && baseTag) return currentTag === baseTag ? 'same' : 'different';
-    if (currentTag || baseTag) return 'different';
-    return entryIdentity(diskEntry) === entryIdentity(baseEntry) ? 'same' : 'unconfirmed';
 }
 
 export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
@@ -106,6 +84,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         lockViolations,
         beforeGet: null,        // async (name, snapshot) => void
         beforePost: null,       // async (name, data) => undefined | 'fail' | 'unknown-applied' | 'unknown-not-applied'
+        afterPost: null,        // async (name, data) => void，落盘后、核对前注入外部改动
         failGet: null,          // (name, index) => boolean
         failPost: null,         // (name, data, index) => 'fail' | 'unknown-applied' | ...
         // 行内控件的独立模型：只在 renderList 或 UI.applyEntryFields 里变，
@@ -174,12 +153,14 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         if (!disk.has(name)) return { status: 'failed', httpStatus: 404 };
         if (decision === 'unknown-applied') {
             disk.set(name, clone(data));
+            if (h.afterPost) await h.afterPost(name, record.data, posts.length);
             return { status: 'unknown', error: 'network dropped after send' };
         }
         if (decision === 'unknown-not-applied') {
             return { status: 'unknown', error: 'network dropped before send' };
         }
         disk.set(name, clone(data));
+        if (h.afterPost) await h.afterPost(name, record.data, posts.length);
         return { status: 'sent', httpStatus: 200 };
     }
 
@@ -201,7 +182,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         entriesFromBookData,
         normField,
         PANEL_FIELDS,
-        buildSessionPatch: (data, batch, identity) => buildSessionPatch(data, batch, identity),
+        buildSessionPatch: (data, batch) => buildSessionPatch(data, batch),
         applySessionWrites,
         verifySessionPatch,
         postBook,
@@ -289,11 +270,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
             error(...args) { errors.push(args); },
         },
         EntryWrites,
-        compareEntry,
         entryFingerprint,
-        readEntryTags,
-        FLAG_FIELDS,
-        entryIdentity,
         TokenStats: {
             beginLoad: () => ({}),
             activeLoad: () => ({}),

@@ -6,7 +6,11 @@ import { contentPopupPatch, keyText } from '../worldbook-popup.js';
 
 async function start(tag = false) {
     const h = createSessionHarness(), a = h.Actions;
-    h.seed('A', [entry(1, 'A'), entry(2, 'two')], tag ? { kelaodeEntryIds: { 1: 't1', 2: 't2' } } : {});
+    // tagged 组必须是条目自身的真实标记；顶层表只诊断，不再回填。
+    h.seed('A', [
+        entry(1, 'A', tag ? { kelaodeEntryId: 't1' } : {}),
+        entry(2, 'two', tag ? { kelaodeEntryId: 't2' } : {}),
+    ]);
     h.seed('B', [entry(1, 'other')]);
     await h.loadNow('A');
     const lose = async () => {
@@ -37,9 +41,9 @@ test('冲突字段退出自动写队列：后续编辑不重放旧冲突', async
     );
 });
 
-// P0：同一 UID 上「一个字段冲突 + 另一个字段写进去」也要分开结算
-test('同 UID 两字段：conflict 保留当时证据，write 按盘值确认', async () => {
-    const { h, a, lose } = await start();
+// P0：同一 UID 上「一个字段冲突 + 另一个字段写进去」也要分开结算（同标正例）
+test('同标同 UID 两字段：conflict 保留当时证据，write 按盘值确认', async () => {
+    const { h, a, lose } = await start(true);
     h.setDiskEntry('A', 1, { comment: 'X' });
     a.updateEntry(1, e => { e.comment = 'C'; });       // conflict
     a.updateEntry(1, e => { e.order = 42; });          // write
@@ -53,6 +57,21 @@ test('同 UID 两字段：conflict 保留当时证据，write 按盘值确认', 
             a.sessionFor('A').intentCount(), h.notifications.length],
         [1, 'A', 42, 'A', 'X', 0, 1],
     );
+});
+
+// B1 反例：双无标且整条变化时，同一 UID 的两字段都拒，不能按字段拆开放行
+test('双无标同 UID 两字段：整 UID 拒绝并各留一份草稿', async () => {
+    const { h, a } = await start();
+    h.setDiskEntry('A', 1, { comment: 'X' });
+    a.updateEntry(1, e => { e.comment = 'C'; });
+    a.updateEntry(1, e => { e.order = 42; });
+    await a.flushPendingSave({ waitForInflight: true });
+
+    assert.equal(h.posts.length, 0, '身份不明时一字段都不写');
+    assert.deepEqual([h.byUid('A', 1).comment, h.byUid('A', 1).order], ['X', 0]);
+    assert.equal(a.conflictsState().filter(item => Number(item.uid) === 1).length, 2);
+    assert.equal(a.sessionFor('A').intentCount(), 0, '拒绝的意图退出自动写队列');
+    assert.equal(h.notifications.length, 0);
 });
 
 // P0：POST 成功但核对读失败（readback-failed）同样按冻结回执结算

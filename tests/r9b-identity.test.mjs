@@ -161,7 +161,8 @@ test('planEntryDiff：reserved 字段不能被普通 patch 修改', () => {
     const before = [E(1)];
     const after = [E(1, { uid: 9, [ENTRY_TAG]: 'FORGED', order: 42 })];
     const result = planEntryDiff(before, after, book(E(1)));
-    assert.equal(result.patches.get(1).uid, undefined);
-    assert.equal(result.patches.get(1)[ENTRY_TAG] === 'FORGED', false);
-    assert.equal(result.patches.get(1).order, 42);
+    // uid 被改过的行整个失去起点：不能按新 uid 找目标，也不能把伪造标记写进磁盘
+    assert.equal(result.patches.size, 0);
+    assert.equal(result.conflicts.some(item => item.reason === 'missing-origin'), true);
+    assert.equal(result.changedUids.length, 0);
 });

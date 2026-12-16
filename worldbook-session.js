@@ -16,40 +16,32 @@
 //   4. observed 只由带令牌的权威读替换，过期令牌一律丢弃；
 //   5. confirmed 是唯一能推进 origin 的依据。
 
-const DEFAULT_FIELDS = {
-    content: '',
-    comment: '',
-    key: [],
-    disable: false,
-    constant: false,
-    order: 0,
-    position: 1,
-    depth: 4,
-};
+import {
+    ENTRY_TAG,
+    RESERVED_FIELDS,
+    captureEntry,
+    captureTarget,
+    cloneValue,
+    indexBook,
+    normField,
+} from './worldbook-identity.js';
+
+export { normField } from './worldbook-identity.js';
 
 // 面板行内控件能展示、也因此需要同步的字段。观测遍历用它判断「这一条有没有变」，
 // 只有真的变过的那几条才需要更新界面，避免每次保存再整表扫一遍。
 export const PANEL_FIELDS = ['comment', 'order', 'depth', 'disable', 'constant', 'selective', 'position'];
 
-// 归一化比较口径：缺省字段按同一套默认值解释，未知字段缺省为 null。
-export function normField(field, value) {
-    if (value === undefined) {
-        if (Object.hasOwn(DEFAULT_FIELDS, field)) return cloneValue(DEFAULT_FIELDS[field]);
-        return null;
-    }
-    return value;
-}
-
-function cloneValue(value) {
-    if (Array.isArray(value)) return value.slice();
-    return value;
-}
+// 这些拒绝说明目标身份已经不可确定：本批之后的新输入也不能继续自动重试。
+const IDENTITY_REJECTIONS = new Set([
+    'stale-target', 'ambiguous', 'needs-relocate', 'missing-target', 'missing-origin',
+]);
 
 function cloneEntry(entry) {
     if (!entry) return null;
     const next = { ...entry };
     // 数组按值复制：起点是「用户当时看到的那份」，不能跟着面板数组一起被改
-    if (Array.isArray(next.key)) next.key = next.key.slice();
+    if (Array.isArray(next.key)) next.key = next.key.map(item => cloneValue(item));
     return next;
 }
 
@@ -69,15 +61,12 @@ function uidOf(raw, fallbackKey) {
  * 观测、只读展示、比较起点共用同一套口径，避免同一份数据在不同路径上被解释成不同条目。
  */
 export function entriesFromBookData(data) {
-    const tags = data?.kelaodeEntryIds && typeof data.kelaodeEntryIds === 'object' ? data.kelaodeEntryIds : {};
     const out = [];
     for (const [key, raw] of Object.entries(data?.entries || {})) {
-        if (!raw || typeof raw !== 'object') continue;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
         const uid = uidOf(raw, key);
         const entry = { ...raw, uid };
-        // 与加载路径同口径：书级表只是旁证，读入时贴到条目上，阶段 A 沿用 R8 的判定
-        const tag = tags[String(uid)] ?? tags[key];
-        if (!entry.kelaodeEntryId && typeof tag === 'string' && tag) entry.kelaodeEntryId = tag;
+        // 只认条目自身标记。顶层 kelaodeEntryIds 只做诊断，读入不回填、不新建、不更新。
         out.push(entry);
     }
     return out;
@@ -113,7 +102,8 @@ export class ConflictStore {
 
     list(book = null) {
         const source = book ? this.items.filter(item => item.book === book) : this.items;
-        return source.map(item => ({ ...item }));
+        // 非破坏性可序列化副本：导出两次不删草稿，JSON 往返也不会丢字段。
+        return structuredClone(source);
     }
 
     countFor(book = null) {
@@ -153,6 +143,9 @@ export class BookSession {
 
         this.observed = new Map();      // uid -> 条目（最近一次权威读）
         this.origin = new Map();        // uid -> 条目（本轮编辑起点）
+        this.originIdentity = new Map();// uid -> 起点身份证据（captureTarget/captureEntry）
+        this.identityIndex = null;      // 最近一次权威快照的索引
+        this.displayedTags = new Map(); // uid -> 面板行当前认的条目自身标记
         this.intents = new Map();       // uid -> Map<field, {seq, uid, field, value, originValue}>
         this.confirmed = new Map();     // uid -> Map<field, {value, seq}>
 
@@ -202,13 +195,18 @@ export class BookSession {
      */
     observe(data, token) {
         if (!this.acceptRead(token)) return false;
+        const index = indexBook(data);
         const next = new Map();
-        for (const entry of entriesFromBookData(data)) {
-            next.set(entry.uid, entry);
-            const previous = this.observed.get(entry.uid);
-            if (!previous || this.panelEntryDiffers(previous, entry)) this.panelSync.add(entry.uid);
+        for (const target of index.entries.values()) {
+            const entry = { ...target.raw, uid: target.uid };
+            next.set(target.uid, entry);
+            const previous = this.observed.get(target.uid);
+            if (!previous || this.panelEntryDiffers(previous, entry)) this.panelSync.add(target.uid);
+            // 面板行当前认的标记只由已验证的权威快照或本批确认推进，不从旧表倒推
+            this.displayedTags.set(target.uid, target.tag);
         }
         this.observed = next;
+        this.identityIndex = index;
         // 只留引用：调用方每次读都会拿到新的克隆，这里不复制整本，避免千条级会话按书存两份
         this.accepted = { data, readSeq: token.readSeq };
         this.reconcileConfirmed();
@@ -326,15 +324,33 @@ export class BookSession {
         const key = Number(uid);
         const pending = this.intents.get(key);
         if (pending && pending.size) return this.origin.get(key) || null;
+        let entry = null;
         if (originEntry && typeof originEntry === 'object') {
-            const entry = cloneEntry(originEntry);
+            entry = cloneEntry(originEntry);
             this.origin.set(key, entry);
-            return entry;
+        } else {
+            const view = this.viewEntry(key);
+            if (!view) return this.origin.get(key) || null;
+            entry = view;
+            this.origin.set(key, view);
         }
-        const view = this.viewEntry(key);
-        if (!view) return this.origin.get(key) || null;
-        this.origin.set(key, view);
-        return view;
+        // 身份证据在用户动手这一刻冻结：标记与当时唯一性取自已接受快照，
+        // 整条持久内容取用户实际看到的这一行（面板可能只同步了部分字段）。
+        this.originIdentity.set(key, this.identityForOrigin(key, entry));
+        return entry;
+    }
+
+    identityForOrigin(uid, entry) {
+        const local = captureEntry(entry);
+        const known = this.identityIndex ? captureTarget(this.identityIndex, uid) : null;
+        if (!known || !known.present) return local;
+        const evidence = { ...known, snapshot: local.snapshot };
+        if (local.tag && known.tag && local.tag !== known.tag) evidence.ambiguous = true;
+        if (local.tag && !known.tag) {
+            evidence.tag = local.tag;
+            evidence.tagCount = 1;
+        }
+        return evidence;
     }
 
     originOf(uid) {
@@ -364,6 +380,8 @@ export class BookSession {
      */
     setIntent(uid, field, value, { originValue = undefined, originPresent = false, originEntry = null } = {}) {
         uid = Number(uid);
+        // uid 与身份标记是凭据，不是用户字段：混在普通 patch 里也一律不接。
+        if (RESERVED_FIELDS.has(field)) return 0;
         const fields = this.intents.get(uid) || new Map();
         const existing = fields.get(field);
         if (!existing) {
@@ -431,11 +449,16 @@ export class BookSession {
      */
     beginBatch() {
         const origin = new Map();
+        const originIdentity = new Map();
         const intents = [];
         let maxSeq = 0;
         for (const [uid, fields] of this.intents) {
             const base = cloneEntry(this.origin.get(uid) || this.viewEntry(uid));
-            if (base) origin.set(uid, base);
+            if (base) {
+                origin.set(uid, base);
+                originIdentity.set(uid, this.originIdentity.get(uid)
+                    || this.identityForOrigin(uid, base));
+            }
             for (const intent of fields.values()) {
                 intents.push({
                     ...intent,
@@ -451,12 +474,25 @@ export class BookSession {
             incarnation: this.incarnation,
             toSeq: maxSeq,
             origin,
+            originIdentity,
             intents,
+            expectedByUid: null,
         };
         this.batch = batch;
         if (intents.length && this.state !== 'unverified') this.state = 'inflight';
         this.lastTouchedAt = Date.now();
         return batch;
+    }
+
+    /**
+     * 冻结本批计划里的身份预期（写入层分配的新标记）。核对与未确认恢复共用它，
+     * 不从最新 observed、面板或表倒推。
+     */
+    noteBatchPlan(batch, expectedByUid) {
+        if (!batch) return;
+        batch.expectedByUid = expectedByUid instanceof Map
+            ? new Map(expectedByUid)
+            : new Map(Object.entries(expectedByUid || {}));
     }
 
     endBatch(batch) {
@@ -484,8 +520,13 @@ export class BookSession {
         for (const receipt of receipts || []) {
             const uid = Number(receipt.uid);
             const current = this.getIntent(uid, receipt.field);
+            if (!receipt.field) continue;
             if (receipt.kind === 'confirmed') {
                 this.setOriginField(uid, receipt.field, receipt.value);
+                // 本批验证通过的补标只推进到同一行，不冒充用户意图或 UI 字段。
+                // 即使发送之后又输入了更新的 C，这一行的身份标记也已经确认，必须一起前进。
+                const expectation = batch.expectedByUid?.get(uid);
+                if (expectation?.tagged && expectation.tag) this.confirmDisplayedTag(uid, expectation.tag);
                 if (current && current.seq > batch.toSeq) {
                     // 发送之后又改过：保留更新的草稿，只把起点推进到已确认值
                     current.originValue = cloneValue(receipt.value);
@@ -512,7 +553,7 @@ export class BookSession {
                     uid,
                     field: receipt.field,
                     local: current ? cloneValue(current.value) : cloneValue(receipt.value),
-                    disk: receipt.diskValue ?? null,
+                    disk: Object.hasOwn(receipt, 'diskValue') ? cloneValue(receipt.diskValue) : null,
                     origin: current ? cloneValue(current.originValue) : null,
                     reason: 'conflict',
                 });
@@ -523,19 +564,23 @@ export class BookSession {
             } else if (receipt.kind === 'reject') {
                 const fields = this.intents.get(uid);
                 if (!fields) continue;
-                for (const [field, intent] of [...fields]) {
-                    if (intent.seq > batch.toSeq) continue;   // 更新的输入不受这批拒绝影响
-                    this.conflicts.add({
-                        book: this.book,
-                        incarnation: this.incarnation,
-                        uid,
-                        field,
-                        local: cloneValue(intent.value),
-                        disk: receipt.diskValue ?? null,
-                        origin: cloneValue(intent.originValue),
-                        reason: receipt.reason || 'rejected',
-                    });
-                    fields.delete(field);
+                const intent = fields.get(receipt.field);
+                if (!intent || intent.seq > batch.toSeq) continue;   // 更新的输入不受这批拒绝影响
+                this.conflicts.add({
+                    book: this.book,
+                    incarnation: this.incarnation,
+                    uid,
+                    field: receipt.field,
+                    local: cloneValue(intent.value),
+                    disk: Object.hasOwn(receipt, 'diskValue') ? cloneValue(receipt.diskValue) : null,
+                    origin: cloneValue(intent.originValue),
+                    reason: receipt.reason || 'rejected',
+                });
+                fields.delete(receipt.field);
+                // 身份不再可用时，同一 UID 发送之后才输入的余稿也不能继续自动重试：
+                // 隔离进冲突箱，等用户看完磁盘再决定，不能落到不确定的新目标上。
+                if (IDENTITY_REJECTIONS.has(receipt.reason)) {
+                    this.isolateRemainingIntents(uid, batch.toSeq, `${receipt.reason}-isolated`);
                 }
                 if (!fields.size) this.intents.delete(uid);
             }
@@ -549,6 +594,50 @@ export class BookSession {
         this.lastTouchedAt = Date.now();
         this.refreshState();
         return { pending: this.intentCount() };
+    }
+
+    /**
+     * 本批验证通过的补标：只允许沿着同一 uid 的已验证行推进。
+     * 起点证据、索引与面板行标记同步前进，下一笔仍认这个新标，不会误判 stale。
+     */
+    confirmDisplayedTag(uid, tag) {
+        if (!tag) return;
+        const key = Number(uid);
+        this.displayedTags.set(key, tag);
+        const target = this.identityIndex?.entries?.get(key);
+        if (target) {
+            if (target.tag && target.tag !== tag) return;   // 别的行已经被换过标，不能借过来
+            target.tag = tag;
+            target.badTag = false;
+            this.identityIndex.byTag.set(tag, new Set([key]));
+        }
+        const evidence = this.originIdentity.get(key);
+        if (evidence) {
+            evidence.tag = tag;
+            evidence.tagCount = 1;
+            evidence.badTag = false;
+        }
+    }
+
+    /** 身份失效后，发送之后才产生的意图隔离成草稿，停止自动重试。 */
+    isolateRemainingIntents(uid, toSeq, reason) {
+        const fields = this.intents.get(Number(uid));
+        if (!fields) return;
+        for (const [field, intent] of [...fields]) {
+            if (intent.seq <= toSeq) continue;
+            this.conflicts.add({
+                book: this.book,
+                incarnation: this.incarnation,
+                uid: Number(uid),
+                field,
+                local: cloneValue(intent.value),
+                disk: null,
+                origin: cloneValue(intent.originValue),
+                reason,
+            });
+            fields.delete(field);
+        }
+        if (!fields.size) this.intents.delete(Number(uid));
     }
 
     /**
@@ -566,6 +655,8 @@ export class BookSession {
                 originValue: cloneValue(intent.originValue),
             })),
             origin: new Map(batch.origin),
+            originIdentity: new Map(batch.originIdentity || []),
+            expectedByUid: new Map(batch.expectedByUid || []),
             receipts: (receipts || []).map(receipt => ({ ...receipt })),
             sent,
             posted,
@@ -596,7 +687,7 @@ export class BookSession {
     reconcileUnverified(diskData) {
         const pending = this.unverifiedBatch;
         if (this.state !== 'unverified' || !pending) return { resolved: false, addedConflicts: 0, receipts: [] };
-        const entries = diskData?.entries || {};
+        const index = indexBook(diskData || {});
         // 按冻结批次当时的回执结算，不重新遍历意图：那一批里已经是 conflict/reject/already
         // 的字段，现在盘上是什么都不能再变成「写进去了」。
         const receipts = [];
@@ -608,25 +699,56 @@ export class BookSession {
                 receipts.push({ ...receipt });
                 continue;
             }
-            const diskEntry = entries[String(receipt.uid)];
-            if (!diskEntry) {
-                receipts.push({ uid: receipt.uid, field: receipt.field, kind: 'reject', reason: 'missing-target' });
+            const uid = Number(receipt.uid);
+            const current = captureTarget(index, uid);
+            const sent = intent ? intent.value : receipt.value;
+            const sentNorm = normField(receipt.field, sent);
+            const base = { uid, field: receipt.field };
+            if (!current.present) {
+                receipts.push({ ...base, kind: 'reject', reason: 'missing-target' });
                 continue;
             }
-            const sent = intent ? intent.value : receipt.value;
-            const actual = normField(receipt.field, diskEntry[receipt.field]);
-            if (sameValue(actual, normField(receipt.field, sent))) {
-                receipts.push({ uid: receipt.uid, field: receipt.field, kind: 'confirmed', value: sent });
-            } else if (intent && sameValue(actual, normField(receipt.field, intent.originValue))) {
-                receipts.push({ uid: receipt.uid, field: receipt.field, kind: 'not-written', value: sent });
+            const rawEntry = index.entries.get(uid).raw;
+            const diskValue = Object.hasOwn(rawEntry, receipt.field) ? rawEntry[receipt.field] : null;
+            if (current.ambiguous) {
+                receipts.push({ ...base, kind: 'reject', reason: 'ambiguous', diskValue });
+                continue;
+            }
+            const expectation = pending.expectedByUid?.get(uid) || null;
+            const expectedTag = expectation ? (expectation.tag || expectation.originTag || '') : '';
+            const actual = normField(receipt.field, rawEntry[receipt.field]);
+            if (expectedTag && current.tag !== expectedTag) {
+                // 发送值在、标记却缺失/异标/重复：不能确认旧目标，保稿拒绝，不自动重发。
+                // 只有「整条仍是起点原值且没有该标」才允许判 not-written 交给 A 的重试。
+                const originEntry = pending.origin?.get(uid);
+                const originSnapshot = originEntry ? captureEntry(originEntry).snapshot : null;
+                const untouched = !current.tag && originSnapshot && current.snapshot === originSnapshot
+                    && !sameValue(actual, sentNorm);
+                receipts.push(untouched
+                    ? { ...base, kind: 'not-written', value: sent }
+                    : { ...base, kind: 'reject', reason: current.tag ? 'stale-target' : 'tag-missing', diskValue });
+                continue;
+            }
+            if (!expectedTag) {
+                // 没有标记预期的写回执（理论上只在兼容补标的旧批次出现）：整条原值才判未写，
+                // 出现发送值却缺标一律拒绝，不能凭字段相等确认。
+                const originEntry = pending.origin?.get(uid);
+                const originSnapshot = originEntry ? captureEntry(originEntry).snapshot : null;
+                const untouched = !current.tag && originSnapshot && current.snapshot === originSnapshot;
+                const oldValue = intent ? intent.originValue : undefined;
+                if (untouched && !sameValue(actual, sentNorm)) {
+                    receipts.push({ ...base, kind: 'not-written', value: sent });
+                } else if (sameValue(actual, sentNorm) || sameValue(actual, normField(receipt.field, oldValue))) {
+                    receipts.push({ ...base, kind: 'confirmed', value: sent });
+                } else {
+                    receipts.push({ ...base, kind: 'conflict', value: sent, diskValue });
+                }
+                continue;
+            }
+            if (sameValue(actual, sentNorm)) {
+                receipts.push({ ...base, kind: 'confirmed', value: sent });
             } else {
-                receipts.push({
-                    uid: receipt.uid,
-                    field: receipt.field,
-                    kind: 'conflict',
-                    value: sent,
-                    diskValue: diskEntry[receipt.field] ?? null,
-                });
+                receipts.push({ ...base, kind: 'conflict', value: sent, diskValue });
             }
         }
         const beforeConflicts = this.conflicts.size();
@@ -662,6 +784,9 @@ export class BookSession {
         }
         this.intents.clear();
         this.origin.clear();
+        this.originIdentity.clear();
+        this.identityIndex = null;
+        this.displayedTags.clear();
         this.confirmed.clear();
         this.observed.clear();
         this.accepted = null;

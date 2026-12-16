@@ -5,7 +5,10 @@ import { createSessionHarness, entry, tick } from './session-harness.mjs';
 
 async function start(tag = false) {
     const h = createSessionHarness(), a = h.Actions;
-    h.seed('A', [entry(1, 'A'), entry(2, 'two')], tag ? { kelaodeEntryIds: { 1: 't1', 2: 't2' } } : {});
+    h.seed('A', [
+        entry(1, 'A', tag ? { kelaodeEntryId: 't1' } : {}),
+        entry(2, 'two', tag ? { kelaodeEntryId: 't2' } : {}),
+    ]);
     h.seed('B', [entry(1, 'other')]);
     await h.loadNow('A');
     assert.equal(a.engineName(), 'session');
@@ -19,8 +22,8 @@ async function start(tag = false) {
     return { h, a, lose };
 }
 
-for (const tag of [false, true]) test('keep conflict ' + tag, async () => {
-    const { h, a, lose } = await start(tag);
+test('keep conflict 同标：写成功部分、冲突字段留当时证据', async () => {
+    const { h, a, lose } = await start(true);
     h.setDiskEntry('A', 1, { comment: 'X' });
     a.updateEntry(1, e => e.comment = 'C');
     a.updateEntry(2, e => e.order = 42);
@@ -31,6 +34,18 @@ for (const tag of [false, true]) test('keep conflict ' + tag, async () => {
     const saved = a.conflictsState().some(c => c.local === 'C' && c.origin === 'A' && c.disk === 'X');
     assert.deepEqual([h.posts.length, h.byUid('A', 1).comment, h.byUid('A', 2).order, saved,
         a.sessionFor('A').intentCount(), h.notifications.length], [1, 'A', 42, true, 0, 1]);
+});
+
+test('keep conflict 双无标：受影响 UID 拒写，无关 UID 仍结算', async () => {
+    const { h, a } = await start(false);
+    h.setDiskEntry('A', 1, { comment: 'X' });
+    a.updateEntry(1, e => e.comment = 'C');
+    a.updateEntry(2, e => e.order = 42);
+    await a.flushPendingSave({ waitForInflight: true });
+
+    assert.deepEqual([h.posts.length, h.byUid('A', 1).comment, h.byUid('A', 2).order,
+        a.conflictsState().length, a.sessionFor('A').intentCount(), h.notifications.length],
+        [1, 'X', 42, 1, 0, 1]);
 });
 
 test('slow recovery listener', { timeout: 4000 }, async () => {

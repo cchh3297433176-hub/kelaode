@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { createActionsHarness, entry, tick, loadNow } from './actions-harness.mjs';
+import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags } from '../worldbook-identity.js';
 
 // R7：
 // 1) 首笔失败后继续编辑，首笔不能丢；失败状态不能被后续成功误清。
@@ -93,13 +94,14 @@ test('批量冲突：返回 conflict，且不抛错、按磁盘重载', async ()
     assert.equal(h.warnings.some(text => /外部修改|删除|未写入/.test(text)), true);
 });
 
-test('API：uid 复用后开关字段被拒，普通字段照常合并', async () => {
+test('API：双无标且整条变化时不再按字段放行，普通字段也一起拒', async () => {
     const source = readFileSync('api.js', 'utf8').replace(/^import .+;\n/gm, '').replace(/^export /gm, '');
     const disk = {
         A: { entries: { 1: { uid: 1, key: ['new'], comment: '别人的新条目', content: '新正文', order: 0, disable: false } } },
     };
     const sample = {
         console, structuredClone: v => structuredClone(v),
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags,
         getContext: () => ({ getRequestHeaders: () => ({}), loadWorldInfo: async () => null, characters: [], characterId: 0 }),
         getCharaFilename: () => 'a.png', world_info: { charLore: [] }, world_names: Object.keys(disk), selected_world_info: [],
         CONFIG: {}, STATE: {}, logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -112,16 +114,49 @@ test('API：uid 复用后开关字段被拒，普通字段照常合并', async (
         toastr: { error() {}, warning() {}, success() {} },
     };
     vm.createContext(sample);
-    vm.runInContext(`${source}\n;globalThis.__api = API; globalThis.__id = entryIdentity;`, sample);
+    vm.runInContext(`${source}\n;globalThis.__api = API;`, sample);
     const api = sample.__api;
     const before = [{ uid: 1, key: ['old'], comment: '旧条目', content: '旧正文', order: 0, disable: false }];
     const after = [{ uid: 1, key: ['old'], comment: '旧条目', content: '旧正文', order: 7, disable: true }];
     const result = await api.saveEntryDiff('A', before, after);
 
-    assert.equal(JSON.stringify(result.conflicts), JSON.stringify([{ uid: 1, fields: ['disable'], staleIdentity: true }]));
+    assert.equal(result.changed, 0, 'B1 起双无标整条变化不按字段放行');
+    assert.equal(JSON.stringify(result.conflicts), JSON.stringify([{
+        uid: 1, fields: ['order', 'disable'], staleIdentity: true, reason: 'needs-relocate',
+    }]));
     assert.equal(disk.A.entries['1'].disable, false, '不能把别人的条目关掉');
-    assert.equal(disk.A.entries['1'].order, 7, '非开关字段仍能合并（不误伤普通编辑）');
+    assert.equal(disk.A.entries['1'].order, 0, 'order 也不能落到新条目上');
     assert.equal(disk.A.entries['1'].comment, '别人的新条目');
+});
+
+test('API：同标不同字段照常合并（B1 的正对照）', async () => {
+    const source = readFileSync('api.js', 'utf8').replace(/^import .+;\n/gm, '').replace(/^export /gm, '');
+    const disk = {
+        A: { entries: { 1: { uid: 1, key: ['old'], comment: '外部新条目', content: '外部正文', order: 0, disable: false, kelaodeEntryId: 'T' } } },
+    };
+    const sample = {
+        console, structuredClone: v => structuredClone(v),
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags,
+        getContext: () => ({ getRequestHeaders: () => ({}), loadWorldInfo: async () => null, characters: [], characterId: 0 }),
+        getCharaFilename: () => 'a.png', world_info: { charLore: [] }, world_names: Object.keys(disk), selected_world_info: [],
+        CONFIG: {}, STATE: {}, logger: { info() {}, warn() {}, error() {}, debug() {} },
+        readBookFromDisk: async name => (name in disk ? JSON.parse(JSON.stringify(disk[name])) : null),
+        writeBookChecked: async (name, data) => { disk[name] = JSON.parse(JSON.stringify(data)); return true; },
+        stableStringify: value => JSON.stringify(value), forgetBook: () => {},
+        event_types: {}, eventSource: { on() {} }, AbortSignal, performance,
+        fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+        document: { getElementById: () => null, createElement: () => ({ style: {}, classList: { toggle() {} } }), body: { appendChild() {} } },
+        toastr: { error() {}, warning() {}, success() {} },
+    };
+    vm.createContext(sample);
+    vm.runInContext(`${source}\n;globalThis.__api = API;`, sample);
+    const before = [{ uid: 1, key: ['old'], comment: '旧条目', content: '旧正文', order: 0, disable: false, kelaodeEntryId: 'T' }];
+    const after = [{ ...before[0], order: 7, disable: true }];
+    const result = await sample.__api.saveEntryDiff('A', before, after);
+    assert.equal(result.changed, 1);
+    assert.deepEqual(disk.A.entries['1'].order, 7);
+    assert.equal(disk.A.entries['1'].disable, true);
+    assert.equal(disk.A.entries['1'].comment, '外部新条目', '同标时保留对方正文');
 });
 
 test('API：按 uid 删除要先核对身份，对不上就拒绝', async () => {
@@ -129,6 +164,7 @@ test('API：按 uid 删除要先核对身份，对不上就拒绝', async () => 
     const disk = { A: { entries: { 2: { uid: 2, key: ['k'], comment: '新建条目', content: '' } } } };
     const sample = {
         console, structuredClone: v => structuredClone(v),
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags,
         getContext: () => ({ getRequestHeaders: () => ({}), loadWorldInfo: async () => null, characters: [], characterId: 0 }),
         getCharaFilename: () => 'a.png', world_info: { charLore: [] }, world_names: Object.keys(disk), selected_world_info: [],
         CONFIG: {}, STATE: {}, logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -141,7 +177,7 @@ test('API：按 uid 删除要先核对身份，对不上就拒绝', async () => 
         toastr: { error() {}, warning() {}, success() {} },
     };
     vm.createContext(sample);
-    vm.runInContext(`${source}\n;globalThis.__api = API; globalThis.__id = entryIdentity;`, sample);
+    vm.runInContext(`${source}\n;globalThis.__api = API; globalThis.__id = entryFingerprint;`, sample);
     const api = sample.__api;
     const staleIdentity = sample.__id({ uid: 2, key: ['k'], comment: 'A-row-2', content: '旧正文' });
 

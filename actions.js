@@ -4,7 +4,8 @@ import { getContext } from '../../../extensions.js';
 import { event_types, eventSource } from '../../../../script.js';
 import { getCharaFilename } from '../../../utils.js';
 import { CONFIG, STATE, THEME_KEY } from './state.js';
-import { API, FLAG_FIELDS, compareEntry, entryFingerprint, readEntryTags, setCharBindings, charSetAuxWorlds } from './api.js';
+import { API, setCharBindings, charSetAuxWorlds } from './api.js';
+import { entryFingerprint } from './worldbook-identity.js';
 import { UI } from './ui.js';
 import { logger } from './logger.js';
 import { EntryWrites } from './worldbook-write-guard.js';
@@ -195,7 +196,16 @@ export const Actions = {
      */
     advanceBaseline(before, sent, result) {
         const conflicts = result?.conflicts || [];
-        if (!conflicts.length) return structuredClone(sent);
+        // 本笔实际补上的身份标记也要进基线：否则下一轮会把「磁盘多了一个新标」误判成外部换条。
+        const tags = result?.tags || {};
+        if (!conflicts.length) {
+            const next = structuredClone(sent);
+            for (const item of next) {
+                const tag = tags[Number(item.uid)];
+                if (tag) item.kelaodeEntryId = tag;
+            }
+            return next;
+        }
         const baseByUid = new Map((before || []).map(item => [Number(item.uid), item]));
         const blocked = new Map();
         for (const item of conflicts) {
@@ -210,6 +220,8 @@ export const Actions = {
             // fields 为空 = 整条都没写（磁盘上已删，或身份对不上）
             if (!fields.size) return structuredClone(prev);
             const merged = structuredClone(entry);
+            const tag = tags[uid];
+            if (tag) merged.kelaodeEntryId = tag;
             for (const field of fields) {
                 if (Object.hasOwn(prev, field)) merged[field] = structuredClone(prev[field]);
                 else delete merged[field];
@@ -468,7 +480,9 @@ export const Actions = {
         if (!session.acceptRead(token)) return { status: 'stale' };
         if (this.isStaleSession(session)) return { status: 'stale' };
 
-        const plan = buildSessionPatch(disk, batch, { compareEntry, readEntryTags, flagFields: FLAG_FIELDS });
+        const plan = buildSessionPatch(disk, batch);
+        // 身份预期在本批计划里冻结：核对与未确认恢复都按它判，不回到最新 observed 或表上找
+        session.noteBatchPlan(batch, plan.expectedByUid);
         if (!plan.writes.size) return { status: 'noop', receipts: plan.receipts, disk, token };
 
         const next = applySessionWrites(disk, plan.writes);
@@ -502,7 +516,7 @@ export const Actions = {
             this.schedulePendingRetry();
             return;
         }
-        const receipts = verifySessionPatch(basis.data, outcome.receipts);
+        const receipts = verifySessionPatch(basis.data, outcome.receipts, batch.expectedByUid);
         const beforeConflicts = session.conflicts.size();
         session.applyReceipts(batch, receipts);
         const added = session.conflicts.size() - beforeConflicts;
@@ -510,8 +524,11 @@ export const Actions = {
             acceptBookSnapshot(session.book, disk);
             session.observe(disk, session.beginRead());
         }
-        // 普通字段保存成功也要让宿主和其它插件知道：锁外只发一次，负载取最新已接受的快照
-        await this.notifySessionBatch(session, batch, session.lastAcceptedData() || basis.data);
+        // 只有本批真有字段确认落盘才发成功通知：身份失效（换标/缺标/重复）时
+        // 即使磁盘值碰巧相等也不能冒充成功；旧回包同样不能发。
+        if (receipts.some(receipt => receipt.kind === 'confirmed')) {
+            await this.notifySessionBatch(session, batch, session.lastAcceptedData() || basis.data);
+        }
         this.syncSessionPanel(session);
         await this.afterSessionReceipts(session, { refresh: added > 0, added });
     },
@@ -1299,10 +1316,22 @@ export const Actions = {
             // 这份 before 就是用户此刻看到的值（面板与控件按同一个口径维护）：
             // 别的页面已经落盘、只是还没显示的时候，起点仍取展示值，不能拿后台的 X 当起点。
             const before = { ...entry };
+            const originalUid = entry.uid;
             updater(entry);
+            // 身份标记是凭据，不接受通用 updater 改动（混在普通字段里也一样）
+            if (JSON.stringify(entry.kelaodeEntryId) !== JSON.stringify(before.kelaodeEntryId)) {
+                if (Object.hasOwn(before, 'kelaodeEntryId')) entry.kelaodeEntryId = before.kelaodeEntryId;
+                else delete entry.kelaodeEntryId;
+            }
+            if (entry.uid !== originalUid) {
+                // uid 是写权凭据，不是用户字段：改了就整笔拒绝，不为新 uid 找目标
+                logger.warn(`条目编辑被拒绝：updater 改了 uid（${originalUid} → ${entry.uid}）`);
+                return false;
+            }
             const session = this.sessionFor(target.book);
             for (const field of Object.keys(entry)) {
                 if (field === 'uid') continue;
+                if (field === 'kelaodeEntryId') continue;
                 if (JSON.stringify(before[field]) !== JSON.stringify(entry[field])) {
                     session.setIntent(entry.uid, field, entry[field], {
                         originEntry: before,

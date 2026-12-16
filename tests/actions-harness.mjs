@@ -2,6 +2,7 @@ import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { EntryWrites } from '../worldbook-write-guard.js';
 import { SessionStore } from '../worldbook-session.js';
+import { entryFingerprint, entryIdentity, planEntryDiff } from '../worldbook-identity.js';
 
 // 直接跑真实的 actions.js（去掉 import/export 后放进沙箱），
 // ST/API/UI 换成可控桩；世界书内容放在一份内存「磁盘」里，
@@ -55,20 +56,9 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
     let nextDiff = null;
 
     const clone = value => JSON.parse(JSON.stringify(value));
-    const stable = value => {
-        if (value === null || typeof value !== 'object') return JSON.stringify(value);
-        if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
-        return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
-    };
-    // 与 api.js 的 entryIdentity 同口径（键序无关）
-    const identityOf = item => stable({ key: item?.key ?? [], comment: item?.comment ?? '', content: item?.content ?? '' });
-    // 与 api.js 的 entryFingerprint 同口径：代次 + 三元组，删除/复制按它核对来源
-    const fingerprintOf = item => stable({
-        tag: item?.kelaodeEntryId ?? '',
-        key: item?.key ?? [],
-        comment: item?.comment ?? '',
-        content: item?.content ?? '',
-    });
+    // 身份纯函数直接来自生产模块，不再在测试工具里另写一套比较器
+    const identityOf = entryIdentity;
+    const fingerprintOf = entryFingerprint;
     const diskEntries = name => (disk.has(name) ? clone(disk.get(name)) : null);
     const storeEntries = (name, entries) => disk.set(name, clone(entries));
 
@@ -120,34 +110,27 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
                 if (saveShouldFail) throw new Error('disk full');
                 const current = diskEntries(name);
                 if (!current) return { ok: false, changed: 0 };
-                const beforeByUid = new Map((before || []).map(item => [Number(item.uid), item]));
+                const data = { entries: Object.fromEntries(current.map(item => [String(item.uid), item])) };
+                const plan = planEntryDiff(before || [], after || [], data);
+                if (!plan.changedUids.length) return { ok: true, changed: 0, conflicts: plan.conflicts };
+                const touched = new Set(plan.changedUids);
                 const byUid = new Map(current.map(item => [Number(item.uid), item]));
-                let touched = 0;
-                for (const item of after || []) {
-                    const uid = Number(item.uid);
-                    const diskEntry = byUid.get(uid);
-                    if (!diskEntry) continue;
-                    const prev = beforeByUid.get(uid);
-                    const patch = {};
-                    for (const [field, value] of Object.entries(item)) {
-                        if (field === 'uid') continue;
-                        if (!prev || JSON.stringify(prev[field]) !== JSON.stringify(value)) patch[field] = clone(value);
-                    }
-                    if (Object.keys(patch).length === 0) continue;
-                    byUid.set(uid, { ...diskEntry, ...patch });
-                    touched += 1;
+                for (const [uid, patch] of plan.patches) {
+                    byUid.set(Number(uid), { ...byUid.get(Number(uid)), ...clone(patch) });
                 }
-                if (!touched) return { ok: true, changed: 0 };
                 storeEntries(name, [...byUid.values()]);
-                return { ok: true, changed: touched };
+                const tags = {};
+                for (const [uid, patch] of plan.patches) {
+                    if (patch.kelaodeEntryId) tags[uid] = patch.kelaodeEntryId;
+                }
+                return { ok: true, changed: touched.size, changedUids: plan.changedUids, conflicts: plan.conflicts, tags };
             },
             createEntry: async (name, newEntries) => {
                 creates.push({ name, entries: clone(newEntries) });
                 const current = diskEntries(name);
                 if (!current) return false;
-                // 和 api.js 一样：新建条目带自己的代次
-                const tagged = clone(newEntries).map((item, index) => ({ ...item, kelaodeEntryId: `new-${Date.now()}-${index}` }));
-                storeEntries(name, [...tagged, ...current]);
+                // 与磁盘行为一致：新建条目的标记不在条目上（生产在顶层表里），先按无标落盘
+                storeEntries(name, [...clone(newEntries), ...current]);
                 return true;
             },
             deleteEntries: async (name, targets) => {

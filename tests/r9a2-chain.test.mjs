@@ -84,14 +84,16 @@ test('已经看到 X 之后乙又改 B：保留 X/C/B', async () => {
     );
 });
 
-test('旧弹窗只改正文：外部改的关键词必须保住', async () => {
+test('旧弹窗只改正文、外部改过关键词：双无标整条变化，拒写并保稿（B1 新规范）', async () => {
     const { h, a, save, external } = await open();
     external({ key: ['Y'] });                            // 乙页改关键词
     // 弹窗打开时正文是 A，用户只改正文
     assert.equal(a.applyEntryDraft(null, 1, { content: 'C' }), true);
     assert.equal(a.sessionFor('A').getIntent(1, 'key'), null);
     await save();
-    assert.deepEqual([h.byUid('A', 1).content, h.byUid('A', 1).key], ['C', ['Y']]);
+    assert.deepEqual([h.byUid('A', 1).content, h.byUid('A', 1).key], ['A', ['Y']], '不写回旧起点');
+    assert.equal(h.posts.length, 0, '整 UID 拒绝，不按字段合并');
+    assert.equal(a.conflictsState().some(item => item.local === 'C' && item.reason === 'needs-relocate'), true);
 });
 
 // ---------- 2.4 / 3.4：核对、恢复与通知 ----------
