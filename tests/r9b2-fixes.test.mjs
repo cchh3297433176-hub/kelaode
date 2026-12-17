@@ -2,10 +2,59 @@
 // 先落失败测试，再按组修；全部使用真实 actions/session/writer + 内存宿主。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
 import { createSessionHarness, entry, tick } from './session-harness.mjs';
 import { BookSession } from '../worldbook-session.js';
 import { applySessionWrites, buildSessionPatch, verifySessionPatch } from '../worldbook-session-writer.js';
-import { indexBook, captureTarget } from '../worldbook-identity.js';
+import {
+    ENTRY_TAG, ENTRY_TAGS_KEY, captureTarget, entryFingerprint, freshTag, indexBook,
+    parseUid, planEntryDiff, readEntryTags,
+} from '../worldbook-identity.js';
+
+// 真实 api.js 的写盘入口：与 r6-write-chain 同一套 vm 沙箱。
+const apiSource = readFileSync('api.js', 'utf8')
+    .replace(/^import .+;\n/gm, '')
+    .replace(/^export /gm, '');
+
+function makeApi(diskInit = {}) {
+    const disk = JSON.parse(JSON.stringify(diskInit));
+    const writes = [];
+    const sample = {
+        console, structuredClone: value => structuredClone(value),
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags, parseUid,
+        getContext: () => ({
+            getRequestHeaders: () => ({}),
+            loadWorldInfo: async name => (name in disk ? JSON.parse(JSON.stringify(disk[name])) : null),
+            characters: [], characterId: 0,
+            updateWorldInfoList: async () => {},
+        }),
+        getCharaFilename: () => 'a.png',
+        world_info: { charLore: [] },
+        world_names: Object.keys(disk),
+        selected_world_info: [],
+        worldInfoCache: { set() {}, delete() {} },
+        CONFIG: { settingsKey: 'k' },
+        STATE: {},
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+        readBookFromDisk: async name => (name in disk ? JSON.parse(JSON.stringify(disk[name])) : null),
+        writeBookChecked: async (name, data) => {
+            writes.push({ name, data: JSON.parse(JSON.stringify(data)) });
+            disk[name] = JSON.parse(JSON.stringify(data));
+            return true;
+        },
+        stableStringify: value => JSON.stringify(value),
+        forgetBook: name => { delete disk[name]; },
+        event_types: {}, eventSource: { on() {} },
+        AbortSignal, performance,
+        fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+        document: { getElementById: () => null, createElement: () => ({ style: {}, classList: { toggle() {} } }), body: { appendChild() {} } },
+        toastr: { error() {}, warning() {}, success() {} },
+    };
+    vm.createContext(sample);
+    vm.runInContext(`${apiSource}\n;globalThis.__api = API;`, sample);
+    return { api: sample.__api, disk, writes };
+}
 
 const tagged = (uid, content, tag, extra = {}) => entry(uid, content, { kelaodeEntryId: tag, ...extra });
 
@@ -153,6 +202,31 @@ test('B1.2-1f 已有 T：弹窗先提交再 flush 正常；在途时提交也能
     assert.equal(h.posts.length, 3);
 });
 
+test('B1.2-1g 丢响应未核对时旧弹窗仍可提交，随后的权威恢复确认补标并落盘正文', async () => {
+    const { h, a, save, drafts } = await open([entry(1, 'old'), entry(2, 'two')]);
+    const token = h.EntryWrites.capture();
+    const evidence = a.captureEntryEvidence(1, token);
+    assert.equal(evidence.tag, '');
+    h.failPost = () => 'unknown-applied';
+    a.updateEntry(1, e => { e.comment = 'new name'; });
+    await save();
+    h.failPost = null;
+    assert.equal(a.sessionFor('A').state, 'unverified');
+    assert.equal(typeof h.byUid('A', 1).kelaodeEntryId, 'string');
+    assert.equal(h.EntryWrites.stillOwned(token), true, '未重绘，弹窗凭据仍有效');
+
+    // 用户没先重载，直接在仍打开的弹窗里保存正文；随后 flush 先核对上一笔再写这一笔
+    assert.equal(a.applyEntryDraft(token, 1, { content: 'body2' }, evidence), true);
+    await save();
+    assert.equal(a.sessionFor('A').state, 'clean');
+    const firstTag = h.byUid('A', 1).kelaodeEntryId;
+    const disk = h.byUid('A', 1);
+    assert.deepEqual(
+        [disk.comment, disk.content, disk.kelaodeEntryId, h.posts.length, drafts().length],
+        ['new name', 'body2', firstTag, 2, 0],
+    );
+});
+
 // ---------------- 2 · 类型开关的字段缺失证据 ----------------
 
 test('B1.2-2a 唯一 T 无外改：类型开关两字段一次写入，selective 不再报 conflict', async () => {
@@ -225,6 +299,18 @@ test('B1.2-2e setIntent 不把缺失字段补成默认值写进 origin', () => {
     assert.equal(Object.hasOwn(s.originOf(1), 'depth'), false);
     assert.equal(s.getIntent(1, 'selective').originValue, undefined);
     assert.equal(s.getIntent(1, 'depth').originValue, undefined);
+});
+
+test('B1.2-2f 双无标且无外改：类型开关两字段与同一个新标一次写入', async () => {
+    const { h, a, save, drafts } = await open([entry(1, 'old')]);
+    a.updateEntry(1, e => { e.constant = true; e.selective = false; });
+    await save();
+    const disk = h.byUid('A', 1);
+    assert.deepEqual(
+        [disk.constant, disk.selective, typeof disk.kelaodeEntryId, h.posts.length, drafts().length],
+        [true, false, 'string', 1, 0],
+    );
+    assert.deepEqual(h.posts[0].data.entries['1'].selective, false);
 });
 
 // ---------------- 3 · UID 判定与最终写入一致 ----------------
@@ -305,6 +391,53 @@ test('B1.2-3d 同批异常目标拒写、合法 UID 仍结算（writer）', () =
     assert.equal(plan.writes.has(1), false);
     assert.equal(plan.writes.get(2)?.order, 7);
     assert.equal(plan.keys.get(2), '2');
+});
+
+test('B1.2-3e 真实 API：合法缺 uid 按规范键写入且不补写 uid，异常数据 0 edit 有拒绝', async () => {
+    const missing = { A: { entries: { '1': { order: 0, kelaodeEntryId: 'T' } } } };
+    const { api, disk, writes } = makeApi(missing);
+    const before = [{ uid: 1, order: 0, kelaodeEntryId: 'T' }];
+    const after = [{ uid: 1, order: 42, kelaodeEntryId: 'T' }];
+    const result = await api.saveEntryDiff('A', before, after);
+    assert.equal(result.changed, 1);
+    assert.deepEqual([...result.changedUids], [1]);
+    assert.equal(disk.A.entries['1'].order, 42);
+    assert.equal(Object.hasOwn(disk.A.entries['1'], 'uid'), false, '不补写无关字段');
+    assert.equal(writes.length, 1);
+
+    for (const bad of [true, [1], '01', 'oops']) {
+        const weird = { A: { entries: { '1': { uid: bad, order: 0, kelaodeEntryId: 'T' } } } };
+        const apiCase = makeApi(weird);
+        const out = await apiCase.api.saveEntryDiff('A',
+            [{ uid: 1, order: 0, kelaodeEntryId: 'T' }],
+            [{ uid: 1, order: 42, kelaodeEntryId: 'T' }]);
+        assert.equal(out.changed, 0, `${JSON.stringify(bad)}: 0 edit`);
+        assert.deepEqual(apiCase.disk, weird, `${JSON.stringify(bad)}: 原始 JSON 不变`);
+        assert.equal(apiCase.writes.length, 0);
+        assert.ok(out.conflicts.length > 0, `${JSON.stringify(bad)}: 有明确拒绝`);
+    }
+});
+
+test('B1.2-3f 真实 API：同批异常目标拒绝、合法 UID 照常写入', async () => {
+    const weird = { A: { entries: {
+        '1': { uid: 'oops', order: 0, kelaodeEntryId: 'T' },
+        '2': { uid: 2, order: 0, kelaodeEntryId: 'U' },
+    } } };
+    const { api, disk } = makeApi(weird);
+    const before = [
+        { uid: 1, order: 0, kelaodeEntryId: 'T' },
+        { uid: 2, order: 0, kelaodeEntryId: 'U' },
+    ];
+    const after = [
+        { uid: 1, order: 42, kelaodeEntryId: 'T' },
+        { uid: 2, order: 7, kelaodeEntryId: 'U' },
+    ];
+    const result = await api.saveEntryDiff('A', before, after);
+    assert.deepEqual([...result.changedUids], [2]);
+    assert.equal(disk.A.entries['2'].order, 7);
+    assert.equal(disk.A.entries['1'].uid, 'oops');
+    assert.equal(disk.A.entries['1'].order, 0);
+    assert.equal(result.conflicts.some(item => Number(item.uid) === 1), true);
 });
 
 // ---------------- 两个顺手项 ----------------

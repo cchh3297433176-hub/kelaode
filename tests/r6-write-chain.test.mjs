@@ -1,8 +1,8 @@
-import test from 'node:test';
+﻿import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
-import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags } from '../worldbook-identity.js';
+import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags } from '../worldbook-identity.js';
 
 // api.js 的写盘语义（R6）：
 // 读基准 = 磁盘上的当前内容；只三方合并改动过的字段；增删按磁盘 uid 排；
@@ -18,7 +18,7 @@ function makeApi(diskInit = {}) {
     const writes = [];
     const sample = {
         console, structuredClone: value => structuredClone(value),
-        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags,
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags,
         getContext: () => ({
             getRequestHeaders: () => ({}),
             loadWorldInfo: async name => (name in disk ? clone(disk[name]) : null),

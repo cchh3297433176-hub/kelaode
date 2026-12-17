@@ -6,7 +6,7 @@ import { world_info, world_names, selected_world_info } from '../../../world-inf
 import { CONFIG, STATE } from './state.js';
 import { logger } from './logger.js';
 import { forgetBook, readBookFromDisk, stableStringify, writeBookChecked } from './worldbook-io.js';
-import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags } from './worldbook-identity.js';
+import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags } from './worldbook-identity.js';
 
 // 条目自身的真实标记（空串/非字符串视为没有）。结构入口只用它做老数据的兜底判断。
 function ownTagOf(entry) {
@@ -388,7 +388,17 @@ export const API = {
             const key = plan.keys.get(uid) ?? String(uid);
             const target = diskEntries[key];
             // 实际键上的条目必须仍是身份判定的那个 uid，绝不写到键错位后的另一个对象。
-            if (!target || Number(target.uid) !== Number(uid)) continue;
+            const row = target ? parseUid(target, key) : null;
+            if (!target || row.invalidUid || row.keyMismatch || row.uid !== Number(uid)) {
+                // 计划与磁盘实际目标对不上时不能静默跳过再报成功：明确记一条拒绝。
+                plan.conflicts.push({
+                    uid,
+                    fields: Object.keys(patch),
+                    staleIdentity: true,
+                    reason: 'missing-target',
+                });
+                continue;
+            }
             diskEntries[key] = { ...target, ...structuredClone(patch) };
             appliedUids.push(uid);
         }

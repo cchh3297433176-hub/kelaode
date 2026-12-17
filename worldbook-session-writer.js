@@ -15,6 +15,7 @@ import {
     freshTag,
     judgeTarget,
     indexBook,
+    parseUid,
     sameFieldValue,
     useTags,
 } from './worldbook-identity.js';
@@ -141,8 +142,8 @@ export function applySessionWrites(diskData, writes, keys = null) {
         const entry = entries[actual];
         if (!entry) continue;
         // 写入前再断言：实际键上那条的 uid 必须还是身份判定的 uid，绝不写到另一个对象上。
-        const actualUid = Number(entry.uid);
-        if (Number.isFinite(actualUid) && actualUid !== Number(uid)) continue;
+        const row = parseUid(entry, actual);
+        if (row.invalidUid || row.keyMismatch || row.uid !== Number(uid)) continue;
         entries[actual] = { ...entry, ...fields };
     }
     return { ...diskData, entries };
@@ -172,6 +173,17 @@ export function verifySessionPatch(diskData, receipts, expectedByUid = null) {
         const expectation = expectedByUid instanceof Map
             ? expectedByUid.get(uid)
             : (expectedByUid?.[uid] || null);
+        if (!expectation) {
+            return {
+                ...receipt,
+                ...base,
+                kind: 'reject',
+                reason: 'missing-expectation',
+                diskValue,
+                diskPresent,
+                verified: true,
+            };
+        }
         const expectedTag = expectation ? (expectation.tag || expectation.originTag || '') : '';
         if (expectedTag && current.tag !== expectedTag) {
             return {

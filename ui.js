@@ -1386,6 +1386,14 @@ export const UI = {
 
         // 打开时的原始数据：保存时只提交真正改过的字段，没动过的正文/关键词逐字节保留
         const original = { content: entry.content || '', keyText: keyText(entry.key) };
+        // 弹窗打开时的字段起点：之后即使面板被外部更新同步过，本次提交的起点仍按用户看到的这一份算。
+        const fieldOrigins = {
+            content: { present: Object.hasOwn(entry, 'content'), value: entry.content },
+            key: {
+                present: Object.hasOwn(entry, 'key'),
+                value: Array.isArray(entry.key) ? entry.key.slice() : entry.key,
+            },
+        };
         const escapeHtml = (str) => (str || '').replace(/[&<>\"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#039;'}[m]));
 
         // 控件先建成空的：HTML 解析会把 CRLF 归一成 LF，还会吃掉紧跟 <textarea> 的第一个换行，
@@ -1419,7 +1427,7 @@ export const UI = {
                 return;
             }
             // 凭据在提交时统一复核；失效就保持弹窗打开、草稿还在
-            const applied = Actions.applyEntryDraft(writeToken, entry.uid, patch, targetEvidence);
+            const applied = Actions.applyEntryDraft(writeToken, entry.uid, patch, targetEvidence, fieldOrigins);
             if (!applied) {
                 toastr.warning('这本世界书已经切换或更新，草稿还在，关闭后重新打开再保存');
                 return;

@@ -1,9 +1,9 @@
-import test from 'node:test';
+﻿import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { createActionsHarness, entry, tick, loadNow } from './actions-harness.mjs';
-import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags } from '../worldbook-identity.js';
+import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags } from '../worldbook-identity.js';
 
 // R7：
 // 1) 首笔失败后继续编辑，首笔不能丢；失败状态不能被后续成功误清。
@@ -101,7 +101,7 @@ test('API：双无标且整条变化时不再按字段放行，普通字段也�
     };
     const sample = {
         console, structuredClone: v => structuredClone(v),
-        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags,
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags,
         getContext: () => ({ getRequestHeaders: () => ({}), loadWorldInfo: async () => null, characters: [], characterId: 0 }),
         getCharaFilename: () => 'a.png', world_info: { charLore: [] }, world_names: Object.keys(disk), selected_world_info: [],
         CONFIG: {}, STATE: {}, logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -136,7 +136,7 @@ test('API：同标不同字段照常合并（B1 的正对照）', async () => {
     };
     const sample = {
         console, structuredClone: v => structuredClone(v),
-        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags,
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags,
         getContext: () => ({ getRequestHeaders: () => ({}), loadWorldInfo: async () => null, characters: [], characterId: 0 }),
         getCharaFilename: () => 'a.png', world_info: { charLore: [] }, world_names: Object.keys(disk), selected_world_info: [],
         CONFIG: {}, STATE: {}, logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -164,7 +164,7 @@ test('API：按 uid 删除要先核对身份，对不上就拒绝', async () => 
     const disk = { A: { entries: { 2: { uid: 2, key: ['k'], comment: '新建条目', content: '' } } } };
     const sample = {
         console, structuredClone: v => structuredClone(v),
-        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, planEntryDiff, readEntryTags,
+        ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags,
         getContext: () => ({ getRequestHeaders: () => ({}), loadWorldInfo: async () => null, characters: [], characterId: 0 }),
         getCharaFilename: () => 'a.png', world_info: { charLore: [] }, world_names: Object.keys(disk), selected_world_info: [],
         CONFIG: {}, STATE: {}, logger: { info() {}, warn() {}, error() {}, debug() {} },

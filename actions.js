@@ -578,14 +578,15 @@ export const Actions = {
                 entry[field] = cloneField(value);
                 total += 1;
             }
-            // 控件真的换了值：这一行的展示快照要跟着走，下一轮起点仍取用户看到的这份。
-            session.noteDisplayedEntry(uid, entry);
             // selective 没有独立控件，但类型开关会把它一起写成意图：跟着同一次已接受快照对齐，
             // 免得下一轮把旧值当成「第三个值」报冲突。
             if (Object.hasOwn(applied, 'constant') && Object.hasOwn(patch, 'selective')
                 && !Object.hasOwn(applied, 'selective')) {
                 entry.selective = cloneField(patch.selective);
             }
+            // 控件真的换了值：这一行的展示快照要跟着走（含上面的 selective 联动），
+            // 下一轮起点仍取用户看到的这份。
+            session.noteDisplayedEntry(uid, entry);
             // 还在聚焦/正在输入的字段这一轮没换掉，留着下次再同步
             if (Object.keys(patch).some(field => !Object.hasOwn(applied, field))) session.keepPanelSync(uid);
             else session.clearPanelSync(uid);
@@ -1305,7 +1306,7 @@ export const Actions = {
         return STATE.editLock;
     },
 
-    updateEntry(uid, updater, token = null, targetEvidence = null) {
+    updateEntry(uid, updater, token = null, targetEvidence = null, fieldOrigins = null) {
         // 过期列表不能成为编辑来源：它可能已经被更新的加载覆盖
         const target = this.verifiedEntryTarget('entry-edit', token);
         if (!target) {
@@ -1318,10 +1319,9 @@ export const Actions = {
 
         // updater 先跑在单条独立候选上：校验通过后才把允许字段提交给真实行与意图。
         // 失败时原行、索引、意图、基线完全不变，不会出现「拒绝前先改了 live 对象」。
-        const before = { ...entry };
-        if (Array.isArray(before.key)) before.key = before.key.slice();
-        const candidate = { ...entry };
-        if (Array.isArray(candidate.key)) candidate.key = candidate.key.slice();
+        const before = structuredClone(entry);
+        // updater 在单条深拷贝候选上运行：嵌套字段怎么改都不会碰到 live 行、索引或观测。
+        const candidate = structuredClone(entry);
         const originalUid = entry.uid;
         updater(candidate);
         if (candidate.uid !== originalUid) {
@@ -1337,17 +1337,38 @@ export const Actions = {
         const changed = Object.keys(candidate).filter(field => field !== 'uid'
             && field !== 'kelaodeEntryId'
             && JSON.stringify(candidate[field]) !== JSON.stringify(before[field]));
-        const copyField = value => (Array.isArray(value) ? value.slice() : value);
+        const copyField = value => structuredClone(value);
+        // 弹窗这类入口可以带上「打开时」的字段起点：只覆盖这次提交涉及的字段，
+        // 其余字段仍取当前行，避免把已经确认过的别的字段一起倒回旧值。
+        let originBase = before;
+        if (fieldOrigins && typeof fieldOrigins === 'object') {
+            originBase = structuredClone(before);
+            for (const [field, origin] of Object.entries(fieldOrigins)) {
+                if (!origin || typeof origin !== 'object') continue;
+                if (origin.present) originBase[field] = structuredClone(origin.value);
+                else delete originBase[field];
+            }
+        }
         if (useSessions) {
             const session = this.sessionFor(target.book);
+            // 弹窗提交带打开时的行证据：同一本书、同一份列表、同一行版本，
+            // 或本页已核实的首次补标关系，才允许沿用标记；否则保稿拒写。
+            let resolvedEvidence = targetEvidence;
+            if (targetEvidence) {
+                resolvedEvidence = session.resolveEntryEvidence(uid, targetEvidence);
+                if (!resolvedEvidence) {
+                    logger.warn(`条目写入被拒绝：弹窗证据已失效（uid ${uid}）`);
+                    return false;
+                }
+            }
             for (const field of changed) {
                 entry[field] = copyField(candidate[field]);
                 // 起点取用户此刻看到的值；身份证据由会话在第一次 setIntent 时冻结。
                 session.setIntent(entry.uid, field, entry[field], {
-                    originEntry: before,
-                    originValue: before[field],
-                    originPresent: Object.hasOwn(before, field),
-                    targetEvidence,
+                    originEntry: originBase,
+                    originValue: originBase[field],
+                    originPresent: Object.hasOwn(originBase, field),
+                    targetEvidence: resolvedEvidence,
                 });
             }
         } else if (changed.length) {
@@ -1384,11 +1405,11 @@ export const Actions = {
      * 正文弹窗保存：正文和关键词一次写入，凭据与条目身份在提交时统一复核。
      * 失败时调用方保持弹窗打开，草稿不丢。
      */
-    applyEntryDraft(token, uid, patch = {}, targetEvidence = null) {
+    applyEntryDraft(token, uid, patch = {}, targetEvidence = null, fieldOrigins = null) {
         return this.updateEntry(uid, entry => {
             if (Object.hasOwn(patch, 'content')) entry.content = patch.content;
             if (Object.hasOwn(patch, 'key')) entry.key = patch.key;
-        }, token, targetEvidence);
+        }, token, targetEvidence, fieldOrigins);
     },
 
     /** 弹窗打开时冻结目标身份证据；提交时把它带回去，旧弹窗不能借到替换对象的新标。 */
@@ -1397,7 +1418,12 @@ export const Actions = {
         if (!owned) return null;
         const session = sessions.get(owned.book);
         const row = session?.displayedEvidence?.get(Number(uid));
-        return row ? structuredClone(row) : null;
+        if (!row) return null;
+        return {
+            ...structuredClone(row),
+            book: session.book,
+            instanceId: session.instanceId,
+        };
     },
 
     /**

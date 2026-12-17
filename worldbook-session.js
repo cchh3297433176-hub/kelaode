@@ -24,6 +24,8 @@ import {
     cloneValue,
     indexBook,
     normField,
+    parseUid,
+    uidOf as identityUidOf,
 } from './worldbook-identity.js';
 
 export { normField } from './worldbook-identity.js';
@@ -35,7 +37,7 @@ export const PANEL_FIELDS = ['comment', 'order', 'depth', 'disable', 'constant',
 // 这些拒绝说明目标身份已经不可确定：本批之后的新输入也不能继续自动重试。
 const IDENTITY_REJECTIONS = new Set([
     'stale-target', 'ambiguous', 'needs-relocate', 'missing-target', 'missing-origin',
-    'tag-missing', 'missing-after-write',
+    'tag-missing', 'missing-after-write', 'missing-expectation',
 ]);
 
 function cloneEntry(entry) {
@@ -50,13 +52,6 @@ function sameValue(a, b) {
     return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function uidOf(raw, fallbackKey) {
-    const value = Number(raw?.uid);
-    if (Number.isFinite(value)) return value;
-    const key = Number(fallbackKey);
-    return Number.isFinite(key) ? key : 0;
-}
-
 /**
  * 把整本书的原始数据（entries 表 + 书级标记）摊成条目列表。
  * 观测、只读展示、比较起点共用同一套口径，避免同一份数据在不同路径上被解释成不同条目。
@@ -65,8 +60,9 @@ export function entriesFromBookData(data) {
     const out = [];
     for (const [key, raw] of Object.entries(data?.entries || {})) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-        const uid = uidOf(raw, key);
-        const entry = { ...raw, uid };
+        const row = parseUid(raw, key);
+        if (row.invalidUid || row.keyMismatch) continue;
+        const entry = { ...raw, uid: row.uid };
         // 只认条目自身标记。顶层 kelaodeEntryIds 只做诊断，读入不回填、不新建、不更新。
         out.push(entry);
     }
@@ -158,6 +154,7 @@ export class BookSession {
         this.orphanReason = null;
 
         this.seq = 0;                   // 意图序号，单调递增
+        this.rowVersion = 0;            // 面板行身份证据的本地版本，安装与确认补标时推进
         this.readSeq = 0;               // 读序号
         this.writeGen = 0;              // 确认写入代次
         this.accepted = null;           // {data, readSeq}：最近一次真正被接纳的权威快照
@@ -254,13 +251,27 @@ export class BookSession {
             const current = index ? captureTarget(index, uid) : null;
             const tag = local.tag;
             const tagCount = tag ? (current && current.tag === tag ? current.tagCount : 1) : 0;
-            next.set(uid, {
+            const ambiguous = !!(local.ambiguous || (current && current.ambiguous) || tagCount > 1);
+            const identity = {
+                ...(current && current.present ? current : {}),
                 uid,
+                present: true,
                 key: current?.key ?? local.key,
                 tag,
                 tagCount,
-                ambiguous: !!(local.ambiguous || tagCount > 1),
+                ambiguous,
                 snapshot: local.snapshot,
+            };
+            next.set(uid, {
+                uid,
+                key: identity.key,
+                tag,
+                tagCount,
+                ambiguous,
+                snapshot: local.snapshot,
+                identity,
+                version: ++this.rowVersion,
+                tagProof: null,
             });
         }
         this.displayedEvidence = next;
@@ -277,6 +288,7 @@ export class BookSession {
         const local = captureEntry(entry);
         if (!local.present) return;
         row.snapshot = local.snapshot;
+        if (row.identity) row.identity.snapshot = local.snapshot;
     }
 
     // 只比对会影响行内控件的字段；标量走 === 快路径，数组/对象才退到序列化比较
@@ -309,7 +321,8 @@ export class BookSession {
         const next = new Map(this.observed);
         for (const entry of entries) {
             if (!entry || entry.uid === undefined || entry.uid === null) continue;
-            const uid = uidOf(entry, entry.uid);
+            const uid = identityUidOf(entry);
+            if (uid === null) continue;
             next.set(uid, { ...entry, uid });
         }
         if (!next.size) return false;
@@ -394,6 +407,7 @@ export class BookSession {
         const row = this.displayedEvidence.get(Number(uid));
         if (!row) return local;
         return {
+            ...(row.identity || {}),
             uid: Number(uid),
             present: true,
             tag: row.tag,
@@ -410,7 +424,7 @@ export class BookSession {
 
     originValueFor(uid, field) {
         const base = this.origin.get(Number(uid));
-        if (base && Object.hasOwn(base, field)) return cloneValue(base[field]);
+        if (base) return Object.hasOwn(base, field) ? cloneValue(base[field]) : undefined;
         return this.viewValue(uid, field);
     }
 
@@ -439,9 +453,8 @@ export class BookSession {
             this.prepareOrigin(uid, originEntry, targetEvidence);
             // 起点取「这个字段第一次编辑时控件实际展示的值」：面板可能还没来得及把
             // 外部已落盘的 X 显示出来，那时 observed 已经是 X，但用户看到的是 A。
-            if (originPresent || originEntry) {
-                this.setOriginField(uid, field, originPresent ? originValue : normField(field, undefined));
-            }
+            // 缺失字段保持缺失，不把默认值实体化进 origin；起点存在性由字段是否在 origin 上体现。
+            if (originPresent) this.setOriginField(uid, field, originValue);
         }
         this.seq += 1;
         fields.set(field, {
@@ -699,9 +712,28 @@ export class BookSession {
         // 只沿同一行推进：已有别的标记说明这一行已经被换过，不覆盖它。
         if (row.tag && row.tag !== tag) return;
         if (target && target.tag && target.tag !== tag) return;
+        if (row.tag === tag) return;
+        const fromVersion = row.version || 0;
+        const fromTag = row.tag || '';
         row.tag = tag;
         row.tagCount = 1;
         row.ambiguous = false;
+        // 本行版本推进，并记下「这一行从无标到 T」的已验证关系：
+        // 弹窗打开时冻结的旧证据只有能对上这条关系，才允许沿用本页补的标记。
+        row.version = ++this.rowVersion;
+        row.tagProof = {
+            uid: key,
+            key: row.key,
+            fromVersion,
+            fromTag,
+            toVersion: row.version,
+            toTag: tag,
+        };
+        if (row.identity) {
+            row.identity.tag = tag;
+            row.identity.tagCount = 1;
+            row.identity.ambiguous = false;
+        }
         this.displayedEvidence.set(key, row);
         if (target) {
             target.tag = tag;
@@ -714,6 +746,42 @@ export class BookSession {
             evidence.tagCount = 1;
             evidence.badTag = false;
         }
+    }
+
+    /**
+     * 弹窗提交时核对打开时冻结的行证据。
+     * 仍持同一行版本 → 原样使用；本页首次补标已核实且能证明同一行同一起点 → 只把身份标记推进到 T。
+     * 列表重绘、行被换掉或证据对不上 → null，调用方保稿拒写。
+     */
+    resolveEntryEvidence(uid, evidence) {
+        if (!evidence || typeof evidence !== 'object') return null;
+        const key = Number(uid);
+        const row = this.displayedEvidence.get(key);
+        if (!row) return null;
+        if (Number(evidence.uid) !== key) return null;
+        if (evidence.book != null && evidence.book !== this.book) return null;
+        if (evidence.instanceId != null && evidence.instanceId !== this.instanceId) return null;
+        if (evidence.key != null && String(evidence.key) !== String(row.key)) return null;
+        if (evidence.version === row.version && (evidence.tag || '') === (row.tag || '')
+            && !!evidence.ambiguous === !!row.ambiguous) {
+            return { ...evidence };
+        }
+        const proof = row.tagProof;
+        if (!proof || !row.tag) return null;
+        if (evidence.version !== proof.fromVersion) return null;
+        if ((evidence.tag || '') !== (proof.fromTag || '')) return null;
+        if (proof.uid !== key || String(proof.key) !== String(row.key)) return null;
+        if (proof.toVersion !== row.version || proof.toTag !== row.tag) return null;
+        const identity = evidence.identity && typeof evidence.identity === 'object'
+            ? { ...evidence.identity, tag: row.tag, tagCount: 1, ambiguous: false }
+            : evidence.identity;
+        return {
+            ...evidence,
+            tag: row.tag,
+            tagCount: 1,
+            ambiguous: false,
+            ...(identity ? { identity } : {}),
+        };
     }
 
     /**
@@ -771,7 +839,9 @@ export class BookSession {
             })),
             origin: new Map(batch.origin),
             originIdentity: new Map(batch.originIdentity || []),
-            expectedByUid: new Map(batch.expectedByUid || []),
+            expectedByUid: batch.expectedByUid instanceof Map
+                ? new Map(batch.expectedByUid)
+                : new Map(Object.entries(batch.expectedByUid || {})),
             receipts: (receipts || []).map(receipt => ({ ...receipt })),
             sent,
             posted,
@@ -832,6 +902,14 @@ export class BookSession {
             const expectation = pending.expectedByUid?.get(uid) || null;
             const expectedTag = expectation ? (expectation.tag || expectation.originTag || '') : '';
             const actual = normField(receipt.field, rawEntry[receipt.field]);
+            if (!expectation) {
+                // 写回执缺少预期身份证据（异常批次）：不能凭字段相等确认，保稿拒绝。
+                receipts.push({
+                    ...base, kind: 'reject', reason: 'missing-expectation', diskValue,
+                    diskPresent: Object.hasOwn(rawEntry, receipt.field),
+                });
+                continue;
+            }
             if (expectedTag && current.tag !== expectedTag) {
                 // 发送值在、标记却缺失/异标/重复：不能确认旧目标，保稿拒绝，不自动重发。
                 // 首次补标批次的例外：本批预期的新标没出现，且整条仍是起点原值且没有该标，
@@ -847,7 +925,7 @@ export class BookSession {
                 continue;
             }
             if (!expectedTag) {
-                // 没有标记预期的写回执（理论上只在兼容补标的旧批次出现）：整条原值才判未写，
+                // 有证据但标记为空的旧批次（兼容补标）：整条原值才判未写，
                 // 出现发送值却缺标一律拒绝，不能凭字段相等确认。
                 const originEntry = pending.origin?.get(uid);
                 const originSnapshot = originEntry ? captureEntry(originEntry).snapshot : null;

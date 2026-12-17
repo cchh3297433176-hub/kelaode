@@ -80,12 +80,66 @@ export function sameFieldValue(field, a, b) {
     return stableStringify(a) === stableStringify(b);
 }
 
+// 宿主条目的实际键只接受规范十进制（无前导零）。别名键、键/uid 错位都不作为可写目标。
+const CANONICAL_KEY = /^(0|[1-9]\d*)$/;
+
+function canonicalKeyNumber(key) {
+    if (typeof key === 'number') return Number.isSafeInteger(key) && key >= 0 ? key : null;
+    if (typeof key !== 'string' || !CANONICAL_KEY.test(key)) return null;
+    const value = Number(key);
+    return Number.isSafeInteger(value) ? value : null;
+}
+
+// 显式 uid 只接受安全非负整数或等价的规范数字串；布尔、数组、空串、null、
+// 前导零、带空白、指数写法、小数与超过 MAX_SAFE_INTEGER 都算异常值。
+function parseUidValue(rawUid) {
+    if (typeof rawUid === 'number') {
+        return Number.isSafeInteger(rawUid) && rawUid >= 0
+            ? { valid: true, uid: rawUid }
+            : { valid: false, uid: null };
+    }
+    if (typeof rawUid === 'string') {
+        const value = canonicalKeyNumber(rawUid);
+        return value === null ? { valid: false, uid: null } : { valid: true, uid: value };
+    }
+    return { valid: false, uid: null };
+}
+
+/**
+ * 受检 uid 解析：只有字段真正缺失（undefined）时才允许回退到规范键；
+ * 显式异常值（null、空串、布尔、数组、前导零、非规范数值、超精度等）一律闭锁，
+ * 不能因为 Number() 恰好相等就混进合法目标。
+ */
+export function parseUid(raw, key) {
+    const keyNumber = canonicalKeyNumber(key);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { uid: null, invalidUid: true, keyMismatch: false, keyNumber, fallback: false, missing: false };
+    }
+    const rawUid = raw.uid;
+    if (rawUid === undefined) {
+        return keyNumber === null
+            ? { uid: null, invalidUid: true, keyMismatch: false, keyNumber, fallback: false, missing: true }
+            : { uid: keyNumber, invalidUid: false, keyMismatch: false, keyNumber, fallback: true, missing: true };
+    }
+    const parsed = parseUidValue(rawUid);
+    if (!parsed.valid) {
+        return { uid: null, invalidUid: true, keyMismatch: false, keyNumber, fallback: false, missing: false };
+    }
+    return {
+        uid: parsed.uid,
+        invalidUid: false,
+        keyMismatch: keyNumber === null || keyNumber !== parsed.uid,
+        keyNumber,
+        fallback: false,
+        missing: false,
+    };
+}
+
 export function uidOf(entry, fallback = null) {
     const raw = entry?.uid;
-    const value = raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
-    if (Number.isFinite(value)) return value;
-    const key = Number(fallback);
-    return Number.isFinite(key) ? key : null;
+    if (raw === undefined) return canonicalKeyNumber(fallback);
+    const parsed = parseUidValue(raw);
+    return parsed.valid ? parsed.uid : null;
 }
 
 export function entryTagOf(entry) {
@@ -148,32 +202,6 @@ export function entrySnapshot(entry, uid = null) {
     }
     const normalized = { uid: resolved, ...target };
     return stableStringify(normalized);
-}
-
-// 宿主条目的实际键只接受规范十进制（无前导零）。别名键、键/uid 错位都不作为可写目标。
-const CANONICAL_KEY = /^(0|[1-9]\d*)$/;
-
-function parseUid(raw, key) {
-    const keyCanonical = typeof key === 'string' && CANONICAL_KEY.test(key);
-    const keyNumber = keyCanonical ? Number(key) : null;
-    const rawUid = raw?.uid;
-    const rawHasUid = rawUid !== undefined && rawUid !== null && rawUid !== '';
-    if (!rawHasUid) {
-        return keyNumber === null
-            ? { uid: null, invalidUid: true, keyMismatch: false, keyNumber, fallback: false }
-            : { uid: keyNumber, invalidUid: false, keyMismatch: false, keyNumber, fallback: true };
-    }
-    const numeric = typeof rawUid === 'number' ? rawUid : Number(rawUid);
-    if (!Number.isInteger(numeric) || numeric < 0) {
-        return { uid: null, invalidUid: true, keyMismatch: false, keyNumber, fallback: false };
-    }
-    return {
-        uid: numeric,
-        invalidUid: false,
-        keyMismatch: keyNumber === null || keyNumber !== numeric,
-        keyNumber,
-        fallback: false,
-    };
 }
 
 // 标记占用用的 token：能定位到 uid 的就按 uid 计，解析不出的按实际键计。
@@ -284,9 +312,7 @@ export function indexEntries(rows) {
             return;
         }
         const rawUid = raw.uid;
-        const key = rawUid === undefined || rawUid === null || rawUid === ''
-            ? String(position + 1)
-            : String(rawUid);
+        const key = rawUid === undefined ? String(position + 1) : String(rawUid);
         const row = parseUid(raw, key);
         const tag = entryTagOf(raw);
         if (tag) {
