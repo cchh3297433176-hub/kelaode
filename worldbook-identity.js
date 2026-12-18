@@ -142,6 +142,42 @@ export function uidOf(entry, fallback = null) {
     return parsed.valid ? parsed.uid : null;
 }
 
+/**
+ * 世界书实例替换的疑似判定（B2 §6）：
+ * 旧书有非空自有标记集合，新书却没有任何一个旧标记（无连续证据），且身份结构明显换了：
+ *   - 新书出现了自有标记（全都不是旧标记）；或
+ *   - 新书整本无标，但有条目按 uid 对不上旧条目的持久快照（整书内容换过）。
+ * 仅新增/改单条、单个丢标、顶层表丢失、普通重载、删除条目（剩下的都能对上旧快照）都不算。
+ * 完全同名同内容恢复、外部完整克隆（标记和内容都一样）无法证明历史连续性，属不可辨边界。
+ */
+export function isSuspectedReplacement(previous, next, { allowEmptyPrevious = false } = {}) {
+    const before = previous?.entries instanceof Map ? previous : indexBook(previous || {});
+    const after = next?.entries instanceof Map ? next : indexBook(next || {});
+    if (!before.entries.size) {
+        // 空旧书没有可对照的标记：只有新旧都空才算「同一份空书」。
+        if (!allowEmptyPrevious) return false;
+        return after.entries.size > 0;
+    }
+    if (!after.entries.size) return false;
+    const oldTags = new Set();
+    for (const target of before.entries.values()) if (target.tag) oldTags.add(target.tag);
+    if (!oldTags.size) return false;
+    const newTags = new Set();
+    for (const target of after.entries.values()) if (target.tag) newTags.add(target.tag);
+    for (const tag of newTags) if (oldTags.has(tag)) return false;
+    if (newTags.size) return true;
+    // 新书整本无标：只有在不止一处结构/内容对不上旧快照时才怀疑整本替换。
+    // 单条书只改字段或单个条目丢标仍走条目身份矩阵（stale-target），不换代。
+    let differences = 0;
+    const uids = new Set([...before.entries.keys(), ...after.entries.keys()]);
+    for (const uid of uids) {
+        const old = before.entries.get(uid);
+        const current = after.entries.get(uid);
+        if (!old || !current || old.snapshot !== current.snapshot) differences += 1;
+    }
+    return differences >= 2;
+}
+
 export function entryTagOf(entry) {
     const tag = entry?.[ENTRY_TAG];
     return typeof tag === 'string' && tag.trim() ? tag : '';

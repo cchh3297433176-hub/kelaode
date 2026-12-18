@@ -4,10 +4,13 @@
 // 只约束本插件面板发起的条目写入（编辑、排序、批量、增删、弹窗保存）；
 // 原生编辑器、正则联动等其他写入链各走自己的链路，不在这里拦。
 
-let owned = null;          // { book, entries, version }
+let owned = null;          // { book, entries, version, incarnation }
 let version = 0;
 let loading = false;
 let loadingBook = null;
+let loadingIncarnation = null;
+// 正在做书级操作（删除/改名/覆盖导入）的书：只挡这一本的新写入与旧凭据，不碰别的书。
+const reserved = new Set();
 
 function bump() {
     version += 1;
@@ -17,9 +20,10 @@ function bump() {
 /**
  * 一次加载开始：旧列表立即失去写权，任何派生写操作都过不了 capture()。
  */
-export function beginLoad(book = null) {
+export function beginLoad(book = null, { incarnation = null } = {}) {
     loading = true;
     loadingBook = book ?? null;
+    loadingIncarnation = incarnation ?? null;
     owned = null;
     bump();
 }
@@ -27,10 +31,12 @@ export function beginLoad(book = null) {
 /**
  * 读回后登记：只有这一份列表能写回这一本书。
  */
-export function finishLoad(book, entries) {
+export function finishLoad(book, entries, { incarnation = null } = {}) {
     loading = false;
     loadingBook = null;
-    owned = { book, entries, version: bump() };
+    const resolved = incarnation ?? loadingIncarnation ?? null;
+    loadingIncarnation = null;
+    owned = { book, entries, version: bump(), incarnation: resolved };
     return { book: owned.book, entries: owned.entries, version: owned.version };
 }
 
@@ -40,6 +46,7 @@ export function finishLoad(book, entries) {
 export function abandonLoad() {
     loading = false;
     loadingBook = null;
+    loadingIncarnation = null;
     owned = null;
     bump();
 }
@@ -55,21 +62,50 @@ export function invalidate() {
  * 取一份写入凭据。只有当前已验证的列表才有。
  */
 export function capture() {
-    return owned ? { book: owned.book, entries: owned.entries, version: owned.version } : null;
+    if (!owned || reserved.has(owned.book)) return null;
+    return {
+        book: owned.book,
+        entries: owned.entries,
+        version: owned.version,
+        incarnation: owned.incarnation,
+    };
 }
 
 /**
  * 凭据是否仍然对应「同一本书的同一份列表」。弹窗排队期间书被换掉就返回 false。
  */
-export function stillOwned(token) {
+export function stillOwned(token, { ignoreReservation = false } = {}) {
     return !!owned && !!token
         && token.version === owned.version
         && token.book === owned.book
-        && token.entries === owned.entries;
+        && token.entries === owned.entries
+        && (token.incarnation == null || owned.incarnation == null || token.incarnation === owned.incarnation)
+        && (ignoreReservation || !reserved.has(token.book));
 }
 
 export function ownsBook(book) {
-    return !!owned && !!book && owned.book === book;
+    return !!owned && !!book && owned.book === book && !reserved.has(book);
+}
+
+/**
+ * 只作废指定书的写权与加载：管理页删乙书不能撤销甲书正在编辑的凭据。
+ */
+export function invalidateBook(book) {
+    if (!book) return;
+    if (owned && owned.book === book) abandonLoad();
+    else if (loading && loadingBook === book) abandonLoad();
+}
+
+export function reserveBook(book) {
+    if (book) reserved.add(book);
+}
+
+export function releaseBook(book) {
+    if (book) reserved.delete(book);
+}
+
+export function isReserved(book) {
+    return !!book && reserved.has(book);
 }
 
 export function isLoading() {
@@ -83,8 +119,11 @@ export function loadingBookName() {
 export function describe() {
     return {
         owned: owned ? { book: owned.book, version: owned.version } : null,
+        incarnation: owned ? owned.incarnation : null,
         loading,
         loadingBook,
+        loadingIncarnation,
+        reserved: [...reserved],
     };
 }
 
@@ -92,6 +131,8 @@ export function reset() {
     owned = null;
     loading = false;
     loadingBook = null;
+    loadingIncarnation = null;
+    reserved.clear();
     version = 0;
 }
 
@@ -103,6 +144,10 @@ export const EntryWrites = {
     capture,
     stillOwned,
     ownsBook,
+    invalidateBook,
+    reserveBook,
+    releaseBook,
+    isReserved,
     isLoading,
     loadingBookName,
     describe,

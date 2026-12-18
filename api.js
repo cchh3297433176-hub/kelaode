@@ -6,7 +6,7 @@ import { world_info, world_names, selected_world_info } from '../../../world-inf
 import { CONFIG, STATE } from './state.js';
 import { logger } from './logger.js';
 import { forgetBook, readBookFromDisk, stableStringify, writeBookChecked } from './worldbook-io.js';
-import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags } from './worldbook-identity.js';
+import { ENTRY_TAG, entryFingerprint, freshTag, parseUid, planEntryDiff } from './worldbook-identity.js';
 
 // 条目自身的真实标记（空串/非字符串视为没有）。结构入口只用它做老数据的兜底判断。
 function ownTagOf(entry) {
@@ -438,21 +438,25 @@ export const API = {
             maxUid = Math.max(maxUid, Number.isFinite(value) ? value : Number(key) || 0);
         }
         const added = [];
-        const entryTags = { ...readEntryTags(diskData) };
+        // 只认条目自身标记；旧顶层表只透传，不更新、不删除
+        const used = new Set();
+        for (const raw of Object.values(entries)) {
+            const own = ownTagOf(raw);
+            if (own) used.add(own);
+        }
         for (const raw of newEntriesArray) {
             maxUid += 1;
             const entry = structuredClone(raw);
             entry.uid = maxUid;
-            // 新条目登记自己的代次：别的页面里对旧 uid 的编辑不能落到它身上
-            const tag = freshTag(new Set(Object.values(entryTags)));
-            entryTags[String(maxUid)] = tag;
-            // B1 过渡：读入只认条目自身标记，新条目必须同时带上它，B2 再统一结构屏障。
+            // 新条目带自己的全新标记：别的页面里对旧 uid 的编辑不能落到它身上
+            const tag = freshTag(used);
+            used.add(tag);
             entry[ENTRY_TAG] = tag;
             entries[maxUid] = entry;
-            added.push({ ...structuredClone(entry), [ENTRY_TAG]: tag });
+            added.push(structuredClone(entry));
         }
         if (!added.length) return false;
-        await writeBookChecked(name, { ...diskData, entries, [ENTRY_TAGS_KEY]: entryTags });
+        await writeBookChecked(name, { ...diskData, entries });
         return added;
     },
 
@@ -470,7 +474,6 @@ export const API = {
             return { ok: false, removed: 0, missing: [], stale: [] };
         }
         const entries = { ...(diskData.entries || {}) };
-        const entryTags = { ...readEntryTags(diskData) };
         let removed = 0;
         const missing = [];
         const stale = [];
@@ -479,19 +482,13 @@ export const API = {
             const expected = typeof target === 'object' && target !== null ? target.identity : null;
             const key = String(uid);
             if (!Object.prototype.hasOwnProperty.call(entries, key)) { missing.push(uid); continue; }
-            // 指纹按「代次 + 三元组」算，代次从书级表补上
-            // 条目自身标记优先；旧表只作老数据的兜底，不能盖掉条目上更新的真实标记
-            const ownTag = ownTagOf(entries[key]);
-            const candidate = ownTag
-                ? entries[key]
-                : (entryTags[key] ? { ...entries[key], [ENTRY_TAG]: entryTags[key] } : entries[key]);
-            if (expected && entryFingerprint(candidate) !== expected) { stale.push(uid); continue; }
+            // 指纹按「条目自身标记 + 三元组」算；旧顶层表不参与放行或兜底
+            if (expected && entryFingerprint(entries[key]) !== expected) { stale.push(uid); continue; }
             delete entries[key];
-            delete entryTags[key];
             removed += 1;
         }
         if (!removed) return { ok: true, removed: 0, missing, stale };
-        await writeBookChecked(name, { ...diskData, entries, [ENTRY_TAGS_KEY]: entryTags });
+        await writeBookChecked(name, { ...diskData, entries });
         return { ok: true, removed, missing, stale };
     },
 
@@ -507,13 +504,10 @@ export const API = {
             return { ok: false, reason: 'book-missing' };
         }
         const entries = { ...(diskData.entries || {}) };
-        const entryTags = { ...readEntryTags(diskData) };
         const source = entries[String(sourceUid)];
         if (!source) return { ok: false, reason: 'deleted' };
-        const sourceWithTag = ownTagOf(source)
-            ? source
-            : (entryTags[String(sourceUid)] ? { ...source, [ENTRY_TAG]: entryTags[String(sourceUid)] } : source);
-        if (expectedIdentity && entryFingerprint(sourceWithTag) !== expectedIdentity) return { ok: false, reason: 'stale' };
+        // 只认条目自身标记；旧顶层表不参与放行或兜底
+        if (expectedIdentity && entryFingerprint(source) !== expectedIdentity) return { ok: false, reason: 'stale' };
 
         let maxUid = -1;
         for (const [key, raw] of Object.entries(entries)) {
@@ -524,13 +518,17 @@ export const API = {
         const copy = structuredClone(source);
         copy.uid = maxUid;
         copy.comment = `${source.comment || '条目'} (副本)`;
-        // 副本是另一条：换新代次，旧列表对来源的编辑不会落到副本上
-        const copyTag = freshTag(new Set(Object.values(entryTags)));
-        entryTags[String(maxUid)] = copyTag;
+        // 副本是另一条：换全新标记，旧列表对来源的编辑不会落到副本上
+        const used = new Set();
+        for (const raw of Object.values(entries)) {
+            const own = ownTagOf(raw);
+            if (own) used.add(own);
+        }
+        const copyTag = freshTag(used);
         copy[ENTRY_TAG] = copyTag;
         entries[maxUid] = copy;
-        await writeBookChecked(name, { ...diskData, entries, [ENTRY_TAGS_KEY]: entryTags });
-        return { ok: true, added: { ...structuredClone(copy), [ENTRY_TAG]: copyTag } };
+        await writeBookChecked(name, { ...diskData, entries });
+        return { ok: true, added: structuredClone(copy) };
     },
 
     async getAllBoundBookNames(forceRefresh = false) {
@@ -652,35 +650,84 @@ export const API = {
         await getContext().updateWorldInfoList();
         invalidateBoundBooksCache();
     },
+    /**
+     * 改名：先读旧书 → 写新名 → 读回核对 → 删前复核旧书 → 删旧 → 迁移绑定/布局。
+     * 不吞错：返回 { ok:true } 或 { ok:false, stage, error, oldExists, newExists }。
+     * 写新失败不删旧；删旧失败保留副本并如实报告两名状态，不自动删副本或重跑。
+     */
     async renameWorldbook(oldName, newName) {
-        if (!newName || world_names.includes(newName)) throw new Error('新书名为空或已存在');
+        const report = (stage, error, oldExists, newExists) => ({
+            ok: false, stage, error: String(error?.message || error), oldExists: !!oldExists, newExists: !!newExists,
+        });
+        if (!oldName || !newName) return report('read-old', '世界书名不能为空', false, false);
+        if (oldName === newName) return report('read-old', '新旧名称相同', true, true);
         const originalContext = getContext();
-        const originalAvatar = originalContext.characters[originalContext.characterId]?.avatar;
+        const originalAvatar = originalContext.characters?.[originalContext.characterId]?.avatar;
         const originalChat = originalContext.chatId;
-        const data = await readBookFromDisk(oldName);
-        if (data) {
-            // Show loading overlay
-            const loader = document.createElement('div');
-            loader.className = 'wb-sort-modal-overlay';
-            loader.style.zIndex = '25000';
-            loader.innerHTML = `
-                <div class="wb-export-card" style="width:320px;text-align:center;padding:24px 16px;">
-                    <div style="font-size:2em;color:var(--SmartThemeAccentColor);margin-bottom:12px;"><i class="fa-solid fa-circle-notch fa-spin"></i></div>
-                    <div style="font-weight:600">正在重命名世界书并同步绑定信息中，请稍候...</div>
-                </div>`;
-            document.body.appendChild(loader);
+        const originalChatMetadata = originalContext.chatMetadata;
+        let data;
+        try {
+            data = await readBookFromDisk(oldName);
+        } catch (error) {
+            return report('read-old', error, true, false);
+        }
+        if (!data) return report('read-old', '旧世界书不存在', false, false);
 
+        // Show loading overlay
+        const loader = document.createElement('div');
+        loader.className = 'wb-sort-modal-overlay';
+        loader.style.zIndex = '25000';
+        loader.innerHTML = `
+            <div class="wb-export-card" style="width:320px;text-align:center;padding:24px 16px;">
+                <div style="font-size:2em;color:var(--SmartThemeAccentColor);margin-bottom:12px;"><i class="fa-solid fa-circle-notch fa-spin"></i></div>
+                <div style="font-weight:600">正在重命名世界书并同步绑定信息中，请稍候...</div>
+            </div>`;
+        document.body.appendChild(loader);
+        try {
+            const { saveBookChecked } = await import('./worldbook-regex.js');
             try {
-                const { saveBookChecked } = await import('./worldbook-regex.js');
                 await saveBookChecked(newName, data);
-                const context = getContext();
-                const verification = await readBookFromDisk(newName);
-                if (!verification || stableStringify(verification) !== stableStringify(data)) {
-                    throw new Error('新书未通过读回核对，已保留原书');
-                }
+            } catch (error) {
+                logger.error('Rename failed at write-new:', error);
+                // 写新可能已部分落盘（POST 成功但读回核对失败）：如实报告新名是否存在
+                let newExists = false;
+                try { newExists = !!(await readBookFromDisk(newName)); } catch { newExists = true; }
+                return report('write-new', error, true, newExists);
+            }
+            // 写新并读回核对：不一致就保留旧书，报告新名已生成但未通过核对
+            let verification = null;
+            try {
+                verification = await readBookFromDisk(newName);
+            } catch (error) {
+                return report('verify-new', error, true, true);
+            }
+            if (!verification || stableStringify(verification) !== stableStringify(data)) {
+                return report('verify-new', '新书未通过读回核对，已保留原书', true, true);
+            }
+            // 删旧前复核旧书：旧书已被外部改过或不存在就不删，保留两份并报告
+            let oldCheck = null;
+            try {
+                oldCheck = await readBookFromDisk(oldName);
+            } catch (error) {
+                return report('delete-old', '删旧前复核失败：' + String(error?.message || error), true, true);
+            }
+            if (!oldCheck) return report('delete-old', '旧书已不存在，未删除', false, true);
+            if (stableStringify(oldCheck) !== stableStringify(data)) {
+                return report('delete-old', '旧书在重命名期间被修改，未删除', true, true);
+            }
+            try {
+                await this.deleteWorldbook(oldName);
+            } catch (error) {
+                logger.error('Rename failed at delete-old:', error);
+                return report('delete-old', error, true, true);
+            }
+            invalidateBoundBooksCache();
 
+            // 绑定迁移与布局联动：失败不误报成功，但副本已可用、旧名已删
+            try {
+                const context = getContext();
                 // Do not rebind a different card if the user switched while copying.
-                if (originalAvatar && originalContext.characters[originalContext.characterId]?.data?.extensions?.world === oldName) {
+                if (originalAvatar && originalContext.characters?.[originalContext.characterId]?.data?.extensions?.world === oldName) {
                     await charUpdatePrimaryWorld(newName, originalAvatar);
                 }
 
@@ -711,18 +758,16 @@ export const API = {
                 }
 
                 // Migrate chat binding
-                if (context.chatId === originalChat && context.chatMetadata === originalContext.chatMetadata && context.chatMetadata?.world_info === oldName) {
+                if (context.chatId === originalChat && context.chatMetadata === originalChatMetadata && context.chatMetadata?.world_info === oldName) {
                     context.chatMetadata.world_info = newName;
                     context.saveMetadataDebounced();
                 }
 
-                // Migrate cache entry to new name before deletion, if present
+                // Migrate cache entry to new name, if present
                 if (STATE.boundBooksCache && STATE.boundBooksCache.data[oldName]) {
                     STATE.boundBooksCache.data[newName] = STATE.boundBooksCache.data[oldName];
                     delete STATE.boundBooksCache.data[oldName];
                 }
-                await this.deleteWorldbook(oldName);
-                invalidateBoundBooksCache();
                 try {
                     const [{ relinkLayoutBook }, { persistLayoutRelink }] = await Promise.all([
                         import('./layout-store.js'), import('./layout-runtime.js'),
@@ -731,12 +776,13 @@ export const API = {
                 } catch {
                     logger.warn('世界书已重命名，但布局身份重新关联未确认');
                 }
-            } catch (e) {
-                logger.error("Rename failed:", e);
-                toastr.error("重命名过程中出现错误: " + e.message);
-            } finally {
-                loader.remove();
+            } catch (error) {
+                logger.error('Rename failed at binding:', error);
+                return report('binding', error, false, true);
             }
+            return { ok: true, oldExists: false, newExists: true };
+        } finally {
+            loader.remove();
         }
     }
 };

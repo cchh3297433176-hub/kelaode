@@ -2,13 +2,20 @@ import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { EntryWrites } from '../worldbook-write-guard.js';
 import { SessionStore } from '../worldbook-session.js';
-import { entryFingerprint, entryIdentity, planEntryDiff } from '../worldbook-identity.js';
+import {
+    ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, entryIdentity, entrySnapshot, freshTag, indexBook, isSuspectedReplacement,
+    judgeTarget, parseUid, planEntryDiff, readEntryTags, sameFieldValue, useTags, captureEntry, captureTarget,
+} from '../worldbook-identity.js';
+import {
+    captureRowEvidence, checkStructurePostcondition, groupKeyOf, nextUidOf, planCopyEntry, planCreateEntry,
+    planDeleteEntries, planFieldChanges, planSortGroups, rekeyEntries,
+} from '../worldbook-structure.js';
 
 // 直接跑真实的 actions.js（去掉 import/export 后放进沙箱），
 // ST/API/UI 换成可控桩；世界书内容放在一份内存「磁盘」里，
 // 读改写按 uid 合并，和 api.js 的语义保持一致。
 const source = await readFile(new URL('../actions.js', import.meta.url), 'utf8');
-const stripped = source.replace(/^import[^\n]*\n/gm, '').replace(/^export /gm, '');
+const stripped = source.replace(/^import[\s\S]*?from\s+['"][^'"]+['"];?\r?\n/gm, '').replace(/^export /gm, '');
 
 export const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -68,9 +75,48 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
         localStorage: { getItem: () => 'legacy', setItem() {}, removeItem() {} },
         SessionStore,
         buildSessionPatch: () => ({ writes: new Map(), receipts: [] }),
-        applySessionWrites: data => data,
+        applySessionWrites: (data, writes, keys) => {
+            if (!writes || !writes.size) return data;
+            const entries = { ...(data.entries || {}) };
+            for (const [uid, fields] of writes) {
+                const key = keys instanceof Map && keys.get(uid) != null ? String(keys.get(uid)) : String(uid);
+                if (entries[key]) entries[key] = { ...entries[key], ...fields };
+            }
+            return { ...data, entries };
+        },
         verifySessionPatch: receipts => receipts,
         postBook: async () => ({ status: 'failed' }),
+        readBookFromDisk: async name => (disk.has(name) ? JSON.parse(JSON.stringify(disk.get(name))) : null),
+        readBookFromDiskResult: async name => (disk.has(name)
+            ? { status: 'ok', data: JSON.parse(JSON.stringify(disk.get(name))), error: null }
+            : { status: 'missing', data: null, error: null }),
+        forgetBook: () => {},
+        isSelfWrite: () => false,
+        notifyBookUpdated: async () => {},
+        stableStringify: value => JSON.stringify(value),
+        ENTRY_TAG,
+        ENTRY_TAGS_KEY,
+        entrySnapshot,
+        freshTag,
+        sameFieldValue,
+        useTags,
+        captureEntry,
+        captureTarget,
+        indexBook,
+        isSuspectedReplacement,
+        parseUid,
+        readEntryTags,
+        judgeTarget,
+        captureRowEvidence,
+        checkStructurePostcondition,
+        groupKeyOf,
+        nextUidOf,
+        planCopyEntry,
+        planCreateEntry,
+        planDeleteEntries,
+        planFieldChanges,
+        planSortGroups,
+        rekeyEntries,
         acceptBookSnapshot: () => {},
         setTimeout,
         clearTimeout,

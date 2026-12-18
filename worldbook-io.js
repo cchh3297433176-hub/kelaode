@@ -70,22 +70,47 @@ export function stableStringify(value) {
  * 由它在确认「这份读仍然算数」之后再调 acceptBookSnapshot——
  * 否则一份迟到的读会把宿主持久缓存也写脏。
  */
-export async function readBookFromDisk(name, { syncCache = true } = {}) {
-    if (!name) return null;
-    const response = await fetch('/api/worldinfo/get', {
-        method: 'POST',
-        headers: getContext().getRequestHeaders(),
-        body: JSON.stringify({ name }),
-        cache: 'no-cache',
-        signal: AbortSignal.timeout(IO_TIMEOUT),
-    });
-    if (response.status === 404) return null;
-    if (!response.ok) throw new Error(`读取世界书失败（HTTP ${response.status}）`);
-    const data = await response.json();
-    if (!data || typeof data !== 'object') return null;
+export async function readBookFromDiskResult(name, { syncCache = true } = {}) {
+    if (!name) return { status: 'error', data: null, error: 'missing-name' };
+    let response;
+    try {
+        response = await fetch('/api/worldinfo/get', {
+            method: 'POST',
+            headers: getContext().getRequestHeaders(),
+            body: JSON.stringify({ name }),
+            cache: 'no-cache',
+            signal: AbortSignal.timeout(IO_TIMEOUT),
+        });
+    } catch (error) {
+        // 超时、断线、代理异常都不能当成「书被删了」
+        return { status: 'error', data: null, error: String(error?.message || error) };
+    }
+    // 只有权威读明确返回 404 才算缺失；其它非 2xx 是读取失败
+    if (response.status === 404) return { status: 'missing', data: null, error: null };
+    if (!response.ok) return { status: 'error', data: null, error: `HTTP ${response.status}` };
+    let data;
+    try {
+        data = await response.json();
+    } catch (error) {
+        return { status: 'error', data: null, error: `bad-json: ${String(error?.message || error)}` };
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return { status: 'error', data: null, error: 'bad-payload' };
+    }
     // 顺手把宿主缓存对齐到磁盘：原生编辑器和其他读取方看到的是刚读到的这份
     if (syncCache) acceptBookSnapshot(name, data);
-    return data;
+    return { status: 'ok', data, error: null };
+}
+
+/**
+ * 兼容旧调用方的读取：成功返回数据，权威 404 返回 null，其它失败抛错。
+ * 需要区分「缺失」与「读取失败」的调用方用 readBookFromDiskResult。
+ */
+export async function readBookFromDisk(name, options = {}) {
+    const result = await readBookFromDiskResult(name, options);
+    if (result.status === 'ok') return result.data;
+    if (result.status === 'missing') return null;
+    throw new Error(`读取世界书失败：${result.error || 'unknown'}`);
 }
 
 /**

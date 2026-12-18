@@ -631,8 +631,8 @@ test('渲染路径不再调用同步 getTokenCount，且废代次与写入权入
     assert.match(actions, /TokenStats\.beginLoad\(this\.tokenIdentity\(intent\), \{ force: true \}\)/);
     assert.match(actions, /if \(!TokenStats\.activeLoad\(\)\) \{/, '读回后要补齐统计代次');
     assert.match(actions, /beginLoadIntent\(name\)/);
-    assert.match(actions, /EntryWrites\.beginLoad\(name\)/, '加载开始即收回写权');
-    assert.match(actions, /EntryWrites\.finishLoad\(name, STATE\.entries\)/, '读回后登记写权');
+    assert.match(actions, /EntryWrites\.beginLoad\(name, \{ incarnation: incarnationOf\(name\) \}\)/, '加载开始即收回写权');
+    assert.match(actions, /EntryWrites\.finishLoad\(name, STATE\.entries, \{ incarnation: incarnationOf\(name\) \}\)/, '读回后登记写权');
     assert.match(actions, /dropLoadIntent\(/, '过期意图要收回写权');
     assert.match(actions, /verifiedEntryTarget\(/, '条目写入统一走所有权校验');
     assert.match(actions, /STATE\.entriesBookName = name;/);

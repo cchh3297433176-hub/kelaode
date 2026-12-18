@@ -190,24 +190,28 @@ test('API：双无标时外部改了正文、旧页改 order → 整 UID 拒绝�
     assert.equal(result.conflicts[0].reason, 'needs-relocate');
 });
 
-test('API：新建 / 复制会登记新代次，删除会清掉对应登记', async () => {
+test('API：新建 / 复制在条目自身写新标，旧顶层表不重建；删除只删目标', async () => {
     const disk = { A: { entries: { 1: { uid: 1, key: ['k'], comment: '源条目', content: 'x' } } } };
     const sample = loadApi(disk);
     const api = sample.__api;
 
     const added = await api.createEntry('A', [{ comment: '新建条目', content: '' }]);
     assert.equal(Array.isArray(added), true);
-    assert.equal(typeof disk.A.kelaodeEntryIds['2'], 'string', '新建要登记代次');
-    const createdTag = disk.A.kelaodeEntryIds['2'];
+    assert.equal(typeof disk.A.entries['2'].kelaodeEntryId, 'string', '新建条目自身带新标');
+    assert.equal(added[0].kelaodeEntryId, disk.A.entries['2'].kelaodeEntryId, '返回值与落盘一致');
+    assert.equal(disk.A.kelaodeEntryIds, undefined, '不重建顶层旧表');
+    const createdTag = disk.A.entries['2'].kelaodeEntryId;
 
     const copy = await api.copyEntry('A', 1, sample.__fp({ uid: 1, key: ['k'], comment: '源条目', content: 'x' }));
     assert.equal(copy.ok, true);
-    assert.equal(typeof disk.A.kelaodeEntryIds['3'], 'string', '复制要登记新代次');
-    assert.notEqual(disk.A.kelaodeEntryIds['3'], createdTag, '副本是另一条');
+    assert.equal(typeof disk.A.entries['3'].kelaodeEntryId, 'string', '副本自身带新标');
+    assert.notEqual(disk.A.entries['3'].kelaodeEntryId, createdTag, '副本是另一条');
+    assert.equal(disk.A.kelaodeEntryIds, undefined, '仍不建顶层表');
 
-    const removed = await api.deleteEntries('A', [{ uid: 2, identity: sample.__fp({ ...disk.A.entries['2'], kelaodeEntryId: createdTag }) }]);
+    const removed = await api.deleteEntries('A', [{ uid: 2, identity: sample.__fp({ ...disk.A.entries['2'] }) }]);
     assert.equal(removed.removed, 1);
-    assert.equal(disk.A.kelaodeEntryIds['2'], undefined, '删除要清掉代次登记');
+    assert.equal(disk.A.entries['2'], undefined, '删除只删目标');
+    assert.equal(disk.A.entries['1'] !== undefined && disk.A.entries['3'] !== undefined, true, '其余条目保留');
 });
 
 test('API：uid 复用后按 uid 删除旧条目会被指纹拒绝', async () => {

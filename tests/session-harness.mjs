@@ -6,8 +6,31 @@ import { applySessionWrites, buildSessionPatch, verifySessionPatch } from '../wo
 import {
     ENTRY_TAG,
     ENTRY_TAGS_KEY,
+    captureEntry,
+    captureTarget,
     entryFingerprint,
+    entrySnapshot,
+    freshTag,
+    indexBook,
+    isSuspectedReplacement,
+    judgeTarget,
+    parseUid,
+    sameFieldValue,
+    stableStringify,
+    useTags,
 } from '../worldbook-identity.js';
+import {
+    captureRowEvidence,
+    checkStructurePostcondition,
+    groupKeyOf,
+    nextUidOf,
+    planCopyEntry,
+    planCreateEntry,
+    planDeleteEntries,
+    planFieldChanges,
+    planSortGroups,
+    rekeyEntries,
+} from '../worldbook-structure.js';
 
 // 会话引擎（默认路径）的集成 harness：
 // 直接跑真实的 actions.js + worldbook-session.js + worldbook-session-writer.js，
@@ -15,7 +38,7 @@ import {
 // 不 stub buildSessionPatch 之类的被测逻辑，也不替换 legacy 测试的 harness。
 
 const source = await readFile(new URL('../actions.js', import.meta.url), 'utf8');
-const stripped = source.replace(/^import[^\n]*\n/gm, '').replace(/^export /gm, '');
+const stripped = source.replace(/^import[\s\S]*?from\s+['"][^'"]+['"];?\r?\n/gm, '').replace(/^export /gm, '');
 
 export const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 const clone = value => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
@@ -40,6 +63,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         chatMetadata: {},
         extensionSettings: {},
         loadWorldInfo: async name => (h.disk.has(name) ? clone(h.disk.get(name)) : null),
+        updateWorldInfoList: async () => {},
     };
     const state = {
         currentBookName: null,
@@ -86,6 +110,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         beforePost: null,       // async (name, data) => undefined | 'fail' | 'unknown-applied' | 'unknown-not-applied'
         afterPost: null,        // async (name, data) => void，落盘后、核对前注入外部改动
         failGet: null,          // (name, index) => boolean
+        getStatus: null,        // (name) => 'missing' | 'error' | null
         failPost: null,         // (name, data, index) => 'fail' | 'unknown-applied' | ...
         // 行内控件的独立模型：只在 renderList 或 UI.applyEntryFields 里变，
         // 所以「只改 STATE 不改控件」的实现能被测出来。
@@ -119,18 +144,29 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         },
     };
 
-    async function readBookFromDisk(name, { syncCache = true } = {}) {
+    async function readBookFromDiskResult(name, { syncCache = true } = {}) {
         const snapshot = disk.has(name) ? clone(disk.get(name)) : null;
         const record = { name, at: Date.now(), snapshot };
         gets.push(record);
         if (h.beforeGet) await h.beforeGet(name, snapshot, record);
         const fail = h.failGet ? h.failGet(name, gets.length) : false;
-        if (fail) throw new Error('读取世界书失败（HTTP 500）');
-        if (syncCache && snapshot) {
+        if (fail) return { status: 'error', data: null, error: '读取世界书失败（HTTP 500）' };
+        const forced = h.getStatus ? h.getStatus(name, gets.length) : null;
+        if (forced === 'error') return { status: 'error', data: null, error: '读取世界书失败（HTTP 500）' };
+        if (forced === 'missing') return { status: 'missing', data: null, error: null };
+        if (!snapshot) return { status: 'missing', data: null, error: null };
+        if (syncCache) {
             cache.set(name, clone(snapshot));
             cacheWrites.push({ name, at: Date.now(), source: 'read' });
         }
-        return snapshot ? clone(snapshot) : null;
+        return { status: 'ok', data: clone(snapshot), error: null };
+    }
+
+    async function readBookFromDisk(name, options = {}) {
+        const result = await readBookFromDiskResult(name, options);
+        if (result.status === 'ok') return result.data;
+        if (result.status === 'missing') return null;
+        throw new Error(result.error || '读取世界书失败');
     }
 
     function acceptBookSnapshot(name, data) {
@@ -187,7 +223,12 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         verifySessionPatch,
         postBook,
         readBookFromDisk,
+        readBookFromDiskResult,
         acceptBookSnapshot,
+        forgetBook: name => { cache.delete(name); },
+        stableStringify,
+        ENTRY_TAG,
+        ENTRY_TAGS_KEY,
         isSelfWrite: name => selfWrites.has(name),
         notifyBookUpdated,
         setTimeout,
@@ -271,6 +312,22 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         },
         EntryWrites,
         entryFingerprint,
+        entrySnapshot,
+        indexBook,
+        isSuspectedReplacement,
+        captureEntry,
+        captureTarget,
+        stableStringify,
+        judgeTarget,
+        parseUid,
+        freshTag,
+        useTags,
+        sameFieldValue,
+        captureRowEvidence,
+        planCreateEntry,
+        planDeleteEntries,
+        planCopyEntry,
+        planFieldChanges,
         TokenStats: {
             beginLoad: () => ({}),
             activeLoad: () => ({}),
@@ -288,6 +345,12 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         requestRegexSync: () => {},
         saveBookChecked: async () => {},
         updateBook: async () => {},
+        rekeyEntries,
+        planSortGroups,
+        groupKeyOf,
+        nextUidOf,
+        checkStructurePostcondition,
+        planFieldChanges: planFieldChanges,
         applyKelaodeTheme() {},
         resolveKelaodeTheme: () => ({}),
         document: {
@@ -307,6 +370,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
 
     Object.assign(h, {
         Actions: sandbox.__Actions,
+        API: sandbox.API,
         EntryWrites: sandbox.EntryWrites,
         ui: sandbox.UI,
         state,

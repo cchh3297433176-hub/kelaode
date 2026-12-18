@@ -5,16 +5,17 @@ import { event_types, eventSource } from '../../../../script.js';
 import { getCharaFilename } from '../../../utils.js';
 import { CONFIG, STATE, THEME_KEY } from './state.js';
 import { API, setCharBindings, charSetAuxWorlds } from './api.js';
-import { entryFingerprint } from './worldbook-identity.js';
 import { UI } from './ui.js';
 import { logger } from './logger.js';
 import { EntryWrites } from './worldbook-write-guard.js';
-import { acceptBookSnapshot, isSelfWrite, notifyBookUpdated, postBook, readBookFromDisk } from './worldbook-io.js';
+import { acceptBookSnapshot, forgetBook, isSelfWrite, notifyBookUpdated, postBook, readBookFromDisk, readBookFromDiskResult } from './worldbook-io.js';
 import { PANEL_FIELDS, SessionStore, entriesFromBookData, normField } from './worldbook-session.js';
 import { applySessionWrites, buildSessionPatch, verifySessionPatch } from './worldbook-session-writer.js';
 import { TokenStats } from './worldbook-tokens.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
-import { confirmBookUpdate, pickUpdateBook, requestRegexSync, saveBookChecked, updateBook, withWorldbookWriteLock } from './worldbook-regex.js';
+import { ENTRY_TAG, captureEntry, captureTarget, indexBook, isSuspectedReplacement, stableStringify } from './worldbook-identity.js';
+import { checkStructurePostcondition, groupKeyOf, planCopyEntry, planCreateEntry, planDeleteEntries, planFieldChanges, planSortGroups, rekeyEntries } from './worldbook-structure.js';
+import { confirmBookUpdate, pickUpdateBook, requestRegexSync, withWorldbookWriteLock } from './worldbook-regex.js';
 
 import { applyKelaodeTheme, resolveKelaodeTheme } from './worldbook-theme.js';
 
@@ -38,11 +39,23 @@ function bumpIncarnation(book) {
     return next;
 }
 
-/** 当前面板里实际显示的那本书的列表；会话被回收过就用它重建观测。 */
+// 未确认的结构/书级操作：同一本书只留一条，后续操作先只读核对，不自动重放。
+const unconfirmedStructure = new Map();
+// 删除结果未知的书：保留预留，直到一次权威读确认它还在或已经不在。
+const pendingDeletes = new Map();
+let structureOpSeq = 0;
+
+/** 当前面板里实际显示的那本书的列表；只有同书实例、同加载意图且仍持有写权时才拿来重建观测。 */
 function activeEntriesFor(book) {
     if (!book) return null;
     if (STATE.currentBookName !== book || STATE.entriesBookName !== book) return null;
-    if (!STATE.entriesIntentId || !Array.isArray(STATE.entries) || !STATE.entries.length) return null;
+    if (!STATE.entriesIntentId || STATE.entriesIntentId !== STATE.loadIntentId) return null;
+    if (!Array.isArray(STATE.entries) || !STATE.entries.length) return null;
+    const intent = STATE.loadIntent;
+    if (!intent || intent.id !== STATE.entriesIntentId || intent.book !== book || intent.epoch !== contextEpoch) return null;
+    const token = EntryWrites.capture();
+    if (!token || token.book !== book || token.entries !== STATE.entries) return null;
+    if (token.incarnation != null && token.incarnation !== incarnationOf(book)) return null;
     return STATE.entries;
 }
 
@@ -73,6 +86,31 @@ function indexPanelEntries(entries) {
 function panelIndex() {
     if (STATE.entriesIndex && STATE.entriesIndex.list === STATE.entries) return STATE.entriesIndex.byUid;
     return indexPanelEntries(STATE.entries);
+}
+
+/**
+ * 确认时的版本对照：只把「不是本页自己提交的」差异算作外部改动。
+ * ownChanges: uid -> Set(field)。字段相等按 normField/sameFieldValue 口径。
+ */
+function externalChangeBetween(baseline, current, ownChanges = new Map()) {
+    const before = indexBook(baseline || {});
+    const after = indexBook(current || {});
+    const uids = new Set([...before.entries.keys(), ...after.entries.keys()]);
+    for (const uid of uids) {
+        const old = before.entries.get(uid);
+        const now = after.entries.get(uid);
+        if (!old || !now) return true;
+        if (old.tag !== now.tag) return true;
+        const own = ownChanges.get(uid) || new Set();
+        const fields = new Set([...Object.keys(old.raw), ...Object.keys(now.raw)]);
+        fields.delete('uid');
+        fields.delete(ENTRY_TAG);
+        for (const field of fields) {
+            if (own.has(field)) continue;
+            if (!sameFieldValue(field, old.raw[field], now.raw[field])) return true;
+        }
+    }
+    return false;
 }
 
 function sessionAutoFlushable(session) {
@@ -108,7 +146,11 @@ const sessions = new SessionStore({
     // 万一会话仍被回收，至少从面板显示的那份列表恢复观测，别让编辑失去起点
     seedEntries: book => activeEntriesFor(book),
 });
-const sessionFlights = new Map();     // book -> 本轮正在写的 promise
+const sessionFlights = new Map();     // book -> { session, promise }：旧实例的 Promise 不挡新实例
+function flightFor(session) {
+    const entry = sessionFlights.get(session.book);
+    return entry && entry.session === session ? entry : null;
+}
 let useSessions = false;   // 未初始化时走旧路径，避免半初始化状态就开始写
 
 function readEngineChoice() {
@@ -277,7 +319,7 @@ export const Actions = {
         }
         const results = await Promise.allSettled(runs);
         // 还有需要自动补写的（退避中的、或在途结束后又冒出输入的）就继续排
-        if ([...sessions.all()].some(session => sessionAutoFlushable(session) && !sessionFlights.has(session.book))) {
+        if ([...sessions.all()].some(session => sessionAutoFlushable(session) && !flightFor(session))) {
             this.schedulePendingRetry();
         }
         const failed = results.find(item => item.status === 'rejected');
@@ -288,10 +330,8 @@ export const Actions = {
     async flushBookSession(book, { waitForInflight = false, auto = false, skipReconcile = false } = {}) {
         const session = this.sessionFor(book);
         if (this.isStaleSession(session)) return true;
-        if (sessionFlights.has(book)) {
-            const inflight = sessionFlights.get(book);
-            return waitForInflight ? inflight : true;
-        }
+        const inflight = flightFor(session);
+        if (inflight) return waitForInflight ? inflight.promise : true;
         // 上笔结果未知：先做一次只读核对。核对得出来就退出 unverified；读不到就一直保持，等下次触发。
         // 切回这本书的加载会自己发一次权威读，那个读兼做核对（见 loadBook 的 skipReconcile），
         // 否则同一次切换会连发两次 GET。
@@ -312,12 +352,13 @@ export const Actions = {
             if (session.retryAt && Date.now() < session.retryAt) return true;
         }
 
-        const flight = this.runSessionBatch(session);
-        sessionFlights.set(book, flight);
+        const promise = this.runSessionBatch(session);
+        sessionFlights.set(book, { session, promise });
         try {
-            return await flight;
+            return await promise;
         } finally {
-            sessionFlights.delete(book);
+            // 只清理自己那一个 flight：旧实例的 Promise 不得清掉同名新实例的 flight
+            if (sessionFlights.get(book)?.session === session) sessionFlights.delete(book);
             // 本轮结束时还有没写完的就接着排：不再看 legacy pendingWrites
             if (session.intentCount() && session.state !== 'unverified' && session.state !== 'orphan') {
                 this.schedulePendingRetry();
@@ -622,7 +663,7 @@ export const Actions = {
         // 整表重绘后控件就是派生视图的一份拷贝，不需要再逐条补同步
         session.clearAllPanelSync();
         if (EntryWrites.isLoading?.()) return;
-        EntryWrites.finishLoad(session.book, entries);
+        EntryWrites.finishLoad(session.book, entries, { incarnation: session.incarnation });
         UI.renderList();
         UI.updateHeaderInfo();
     },
@@ -649,7 +690,7 @@ export const Actions = {
             if (useSessions) {
                 for (const session of sessions.all()) {
                     if (!sessionAutoFlushable(session)) continue;
-                    if (sessionFlights.has(session.book)) continue;
+                    if (flightFor(session)) continue;
                     const due = Math.max(0, (session.retryAt || 0) - now);
                     best = best == null ? due : Math.min(best, due);
                 }
@@ -663,7 +704,7 @@ export const Actions = {
         retryTimer = setTimeout(() => {
             retryTimer = null;
             const hasWork = useSessions
-                ? [...sessions.all()].some(session => sessionAutoFlushable(session) && !sessionFlights.has(session.book))
+                ? [...sessions.all()].some(session => sessionAutoFlushable(session) && !flightFor(session))
                 : pendingWrites.size > 0;
             if (!hasWork) return;
             this.flushPendingSave({ waitForInflight: false, auto: true }).catch(() => {
@@ -758,6 +799,68 @@ export const Actions = {
         if (deletedBooks.has(target.book)) {
             logger.warn(`条目写入取消："${target.book}" 已删除`);
             return { ok: false, status: 'rejected', changed: 0, changedUids: [], conflicts: [] };
+        }
+        if (useSessions) {
+            // 会话引擎：按字段差异生成结构计划，复用共用屏障与草稿箱
+            const token = EntryWrites.capture();
+            if (!token) {
+                this.rejectEntryWrite(origin);
+                return { ok: false, status: 'rejected', changed: 0, changedUids: [], conflicts: [] };
+            }
+            const ticket = this.structureTicket(origin, token);
+            const byUid = new Map((before || []).map(item => [Number(item?.uid), item]));
+            const items = [];
+            for (const item of list || []) {
+                const uid = Number(item?.uid);
+                const prior = byUid.get(uid);
+                if (!prior) continue;
+                const fields = {};
+                const origins = {};
+                let changed = false;
+                for (const field of Object.keys(item || {})) {
+                    if (field === 'uid' || field === ENTRY_TAG) continue;
+                    if (sameFieldValue(field, prior[field], item[field])) continue;
+                    fields[field] = structuredClone(item[field]);
+                    origins[field] = structuredClone(prior[field]);
+                    changed = true;
+                }
+                if (!changed) continue;
+                const evidence = this.captureStructureEvidence([uid], token)[0];
+                if (!evidence) continue;
+                items.push({ uid, evidence, fields, origins });
+            }
+            if (!items.length) {
+                return { ok: true, status: 'none', changed: 0, changedUids: [], conflicts: [], book: target.book };
+            }
+            const outcome = await this.runStructureOperation(ticket, (disk, t, session) => {
+                const resolved = items.map(item => ({
+                    ...item,
+                    evidence: this.resolveStructureEvidence(item.evidence, session),
+                }));
+                const plan = planFieldChanges(disk, resolved);
+                if (!plan.writes.size) {
+                    return {
+                        conflicts: plan.conflicts, receipts: plan.receipts,
+                        nothingToWrite: true, disk,
+                    };
+                }
+                return {
+                    data: applySessionWrites(disk, plan.writes, plan.keys),
+                    pending: { kind: 'field-changes', expected: { changes: plan.changes } },
+                    changedUids: [...plan.writes.keys()],
+                    conflicts: plan.conflicts,
+                    receipts: plan.receipts,
+                };
+            });
+            const status = outcome.status === 'ok' || outcome.status === 'none' ? outcome.status
+                : (outcome.status === 'partial' || outcome.status === 'conflict') ? outcome.status : 'failed';
+            return {
+                ok: status === 'ok' || status === 'none' || status === 'partial',
+                status, changed: outcome.changed || 0, changedUids: outcome.changedUids || [],
+                conflicts: outcome.conflicts || [], book: target.book,
+                ...(outcome.status === 'unconfirmed' || outcome.status === 'posted-unverified' || outcome.status === 'cancelled' || outcome.status === 'rejected' || outcome.status === 'failed'
+                    ? { barrierStatus: outcome.status } : {}),
+            };
         }
         try {
             const result = await withWorldbookWriteLock(
@@ -947,19 +1050,25 @@ export const Actions = {
 
     markBookDeleted(book) {
         if (!book) return;
-        // 本插件已经确认这本书没了：立即作废旧会话的写入资格，未结草稿转成孤立草稿。
-        // 之后同名新建是另一个实例，旧意图、旧起点与迟到回执一律不继承。
+        // 本插件已经确认这本书没了：立即作废这本书的写入资格，未结草稿转成孤立草稿。
+        // 只动这一本：管理页删乙书不能撤销甲书正在编辑的凭据。
         const session = sessions.get(book);
         if (session) session.invalidate('orphan', { draftReason: 'book-deleted' });
         sessions.drop(book);
         bumpIncarnation(book);
         deletedBooks.add(book);
-        // 挂起的加载/意图立即失效：迟到的读回不能再授权写权
-        loadIntentSeq += 1;
-        STATE.loadIntentId = loadIntentSeq;
-        STATE.loadIntent = null;
-        EntryWrites.abandonLoad();
+        unconfirmedStructure.delete(book);
+        pendingDeletes.delete(book);
+        // 这本书挂起的加载意图立即失效：迟到的读回不能再授权写权，别的书不受影响
+        if (STATE.loadIntent?.book === book) {
+            loadIntentSeq += 1;
+            STATE.loadIntentId = loadIntentSeq;
+            STATE.loadIntent = null;
+        }
+        EntryWrites.invalidateBook(book);
         pendingWrites.delete(book);
+        sessionFlights.delete(book);
+        forgetBook(book);
         if (STATE.currentBookName === book) {
             STATE.currentBookName = null;
             STATE.entries = [];
@@ -976,6 +1085,9 @@ export const Actions = {
         // 同名重建/导入覆盖是另一个实例：旧会话不复活，旧草稿留在冲突箱里
         sessions.drop(book, { draftReason: 'book-replaced' });
         if (bump) bumpIncarnation(book);
+        EntryWrites.invalidateBook(book);
+        unconfirmedStructure.delete(book);
+        pendingDeletes.delete(book);
     },
 
     isBookAlive(book) {
@@ -1148,7 +1260,7 @@ export const Actions = {
         // 第一个 await 之前先登记意图：之后每次回包都要复核自己还算不算数
         const intent = this.beginLoadIntent(name);
         // 换书即收回旧列表的写权：加载期间的编辑、排序、批量都落不到新书上
-        EntryWrites.beginLoad(name);
+        EntryWrites.beginLoad(name, { incarnation: incarnationOf(name) });
         if (useSessions) {
             // 只结这本书自己那笔；不等在途、也不因为别的书失败而取消这次切换。
             // 本书没结算的意图留在会话里，回来时按草稿恢复。
@@ -1184,28 +1296,49 @@ export const Actions = {
             let loadedEntries = null;
             let provisional = false;
             if (useSessions) {
-                const session = this.sessionFor(name);
+                let session = this.sessionFor(name);
                 let rawData = null;
                 let observed = false;
+                let replacedOnce = false;
+                let attempts = 0;
                 // 读令牌在请求发出之前取：晚到的回包不能重新获得授权。
                 // 若这次读期间有确认写入或更晚的读抢先，就重读一次——「被抢先」不是内容错误。
-                for (let attempt = 0; attempt < 3 && !observed; attempt += 1) {
+                while (!observed && attempts < 4) {
+                    attempts += 1;
                     const token = session.beginRead();
-                    rawData = null;
+                    let read;
                     try {
-                        rawData = await readBookFromDisk(name, { syncCache: false });
+                        read = await readBookFromDiskResult(name, { syncCache: false });
                     } catch (error) {
-                        logger.warn('权威读取失败，退回宿主缓存', { book: name, error: String(error?.message || error) });
+                        read = { status: 'error', data: null, error: String(error?.message || error) };
                     }
-                    if (!rawData) {
-                        // 宿主 loadWorldInfo 可能直接命中客户端缓存：503 时它照样返回旧内容。
-                        // 这类数据只配临时展示——不观测、不核销、不写缓存、不授写权、不发事件，
-                        // 否则一次持续失败的读取就能把 unverified 错误结清。
+                    if (read.status === 'missing') {
+                        // 有效权威读明确缺书：作废旧实例，不能当普通读取失败继续编辑
+                        this.markBookDeleted(name);
+                        toastr.error(`无法加载世界书 "${name}"：这本书已不存在`);
+                        return;
+                    }
+                    if (read.status === 'error') {
+                        // 读取失败（超时/坏 JSON/非 2xx）：不是删除，也不观测、不写缓存、不授写权。
+                        // 旧会话与待写保留，宿主缓存只配临时展示。
+                        logger.warn('权威读取失败，退回宿主缓存', { book: name, error: read.error });
                         const cached = await getContext().loadWorldInfo(name);
                         if (!cached) throw new Error(`Worldbook ${name} not found`);
                         loadedEntries = entriesFromBookData(cached);
                         provisional = true;
                         break;
+                    }
+                    rawData = read.data;
+                    // 外部同名整体替换：旧书有非空标记集合而新书无任何旧标记、身份结构明显换了。
+                    // 只换代一次，新实例重读一次再观测；单条变化/丢标/普通重载不走这里。
+                    if (!replacedOnce && session.identityIndex
+                        && isSuspectedReplacement(session.identityIndex, indexBook(rawData), { allowEmptyPrevious: true })) {
+                        replacedOnce = true;
+                        session.invalidate('replaced', { draftReason: 'book-replaced' });
+                        sessions.drop(name, { draftReason: 'book-replaced' });
+                        bumpIncarnation(name);
+                        session = this.sessionFor(name);
+                        continue;
                     }
                     observed = session.observe(rawData, token);
                     if (observed) {
@@ -1220,6 +1353,13 @@ export const Actions = {
                     return;
                 }
                 if (!provisional) {
+                    // 上次结构操作结果未知的话，这份权威读正好用来核对：已生效结清一次，
+                    // 明确未生效允许重新发起，证据不足继续阻止重复。不在这里自动重放。
+                    const pendingOp = unconfirmedStructure.get(name);
+                    if (pendingOp && rawData) {
+                        const verdict = checkStructurePostcondition(pendingOp.pending, rawData);
+                        if (verdict === 'applied' || verdict === 'not-applied') unconfirmedStructure.delete(name);
+                    }
                     // 上次保存结果未知的话，这份权威读正好用来核对：发送值/原值/第三方值分别结算。
                     // 复用同一次读取，不再另发核对请求。
                     if (session.state === 'unverified') {
@@ -1257,7 +1397,8 @@ export const Actions = {
                 return (a.order ?? 0) - (b.order ?? 0) || a.uid - b.uid;
             });
             // 列表真正安装时冻结每一行的身份证据；后续 observe 不把新标灌回旧行。
-            this.sessionFor(name).installPanelRows(STATE.entries);
+            // 缓存降级的临时展示不安装证据：那会把旧会话冻结的行换成缓存内容。
+            if (!provisional) this.sessionFor(name).installPanelRows(STATE.entries);
 
             // 加载期间换过模型/分词器的话，代次已经被作废；这里按读回的列表补一代，
             // 不让统计停在空的 0/12
@@ -1271,7 +1412,7 @@ export const Actions = {
                 toastr.warning('权威读取失败，面板暂时只显示缓存内容，编辑已暂停；请重试加载');
             } else {
                 // 读回的这个列表现在才获得写权：其余入口都拿不到这份凭据
-                EntryWrites.finishLoad(name, STATE.entries);
+                EntryWrites.finishLoad(name, STATE.entries, { incarnation: incarnationOf(name) });
             }
 
             UI.updateHeaderInfo();
@@ -1431,6 +1572,10 @@ export const Actions = {
      * 凭据必须在动手之前抓，flush 之后只做复核——等待期间切了书就取消这次结构操作，
      * 已经发出的那笔编辑仍按原书落盘，不会被取消，也不会落到新选中的书。
      */
+    /**
+     * 旧引擎（legacy）的增删复制前置：先把待保存的编辑落盘，再复核「还是不是刚才那本书」。
+     * 会话引擎走 runStructureOperation 共用屏障，不走这里。
+     */
     async settleBeforeStructureChange(origin) {
         const token = EntryWrites.capture();
         if (!token) {
@@ -1471,7 +1616,363 @@ export const Actions = {
         return verified;
     },
 
+    // ---------- R9-B2：结构/书级操作屏障 ----------
+
+    /**
+     * 同步取票据：opId、类型、书、实例代次、列表 token、上下文版本、当前会话实例。
+     * 票据只带这些不可变标识，证据在各自的 capture* 里冻结成字符串快照。
+     */
+    /**
+     * 本页对这本书已提交（在途）或刚确认的字段：用于确认基线对照时排除自己的改动。
+     * 会话里 observed 已是确认后磁盘，confirmed 里还留着确认值，意图里是未发草稿。
+     */
+    collectOwnPendingChanges(book) {
+        const own = new Map();
+        const add = (uid, field) => {
+            const key = Number(uid);
+            if (!Number.isFinite(key)) return;
+            if (!own.has(key)) own.set(key, new Set());
+            own.get(key).add(field);
+        };
+        const session = sessions.get(book);
+        if (!session) return own;
+        for (const [uid, fields] of session.intents || []) {
+            for (const field of fields.keys()) add(uid, field);
+        }
+        for (const [uid, fields] of session.confirmed || []) {
+            for (const field of fields.keys()) add(uid, field);
+        }
+        if (session.batch) {
+            for (const intent of session.batch.intents || []) add(intent.uid, intent.field);
+        }
+        if (session.unverifiedBatch) {
+            for (const intent of session.unverifiedBatch.batch?.intents || []) add(intent.uid, intent.field);
+        }
+        return own;
+    },
+
+    structureTicket(kind, token, extra = {}) {
+        if (!token) return null;
+        const session = useSessions ? sessions.get(token.book) : null;
+        const context = getContext();
+        return {
+            opId: ++structureOpSeq,
+            kind,
+            book: token.book,
+            incarnation: incarnationOf(token.book),
+            token,
+            epoch: contextEpoch,
+            intentId: STATE.loadIntentId,
+            charId: context?.characterId ?? null,
+            groupId: context?.groupId ?? null,
+            chatId: context?.chatId ?? null,
+            instanceId: session?.instanceId ?? null,
+            ...extra,
+        };
+    },
+
+    /**
+     * 冻结结构操作目标：行身份（标记/唯一性/实际键）取面板冻结行，
+     * 完整持久内容取会话当前视图（观测 + 已确认 + 未发草稿），等待前的点击时刻固定。
+     */
+    captureStructureEvidence(uids, token = null) {
+        const owned = token ? (EntryWrites.stillOwned(token) ? token : null) : EntryWrites.capture();
+        if (!owned) return [];
+        const session = useSessions ? sessions.get(owned.book) : null;
+        const rows = [];
+        for (const rawUid of uids || []) {
+            const uid = Number(rawUid);
+            if (!Number.isFinite(uid)) continue;
+            const row = session?.displayedEvidence?.get(uid) || null;
+            const view = session ? session.viewEntry(uid) : null;
+            const entry = view || (owned.entries || []).find(item => Number(item?.uid) === uid) || null;
+            if (!entry) continue;
+            const ownTag = typeof entry[ENTRY_TAG] === 'string' && entry[ENTRY_TAG].trim() ? entry[ENTRY_TAG] : '';
+            rows.push({
+                uid,
+                present: true,
+                tag: row ? (row.tag || '') : ownTag,
+                ambiguous: row ? !!row.ambiguous : false,
+                snapshot: entrySnapshot(entry, uid),
+                key: row && row.key != null ? String(row.key) : String(uid),
+                book: owned.book,
+                instanceId: session?.instanceId ?? null,
+                version: row?.version ?? null,
+            });
+        }
+        return rows;
+    },
+
+    /**
+     * 排序弹窗打开时冻结各组成员、位置/深度（分组键）和原 order。
+     * 保存时只用这份冻结分组，不拿最新列表重算。
+     */
+    captureSortGroups(token = null) {
+        const owned = token ? (EntryWrites.stillOwned(token) ? token : null) : EntryWrites.capture();
+        if (!owned) return [];
+        const session = useSessions ? sessions.get(owned.book) : null;
+        const entries = session ? session.materialize() : (owned.entries || []);
+        const groups = new Map();
+        for (const entry of entries) {
+            const uid = Number(entry?.uid);
+            if (!Number.isFinite(uid)) continue;
+            const key = groupKeyOf(entry);
+            const evidence = this.captureStructureEvidence([uid], owned)[0];
+            if (!evidence) continue;
+            if (!groups.has(key)) groups.set(key, { key, items: [] });
+            groups.get(key).items.push({ uid, order: entry.order ?? 0, evidence });
+        }
+        return [...groups.values()];
+    },
+
+    /**
+     * 等待期间本页刚确认过首次补标：只有面板行带可核对的「无标 → T」关系、
+     * 且整条持久内容仍吻合时，才允许把冻结证据的标记推进到 T；否则保持原证据让计划拒写。
+     */
+    resolveStructureEvidence(evidence, session) {
+        if (!evidence) return null;
+        const row = session?.displayedEvidence?.get(Number(evidence.uid));
+        if (!row || !row.tag || row.tag === evidence.tag) return evidence;
+        const proof = row.tagProof;
+        if (proof && Number(proof.uid) === Number(evidence.uid)
+            && (proof.fromTag || '') === (evidence.tag || '')
+            && proof.toTag === row.tag
+            && (row.key == null || String(row.key) === String(evidence.key))) {
+            return { ...evidence, tag: row.tag, ambiguous: false };
+        }
+        return evidence;
+    },
+
+    /** 结构操作冲突进草稿箱：按目标项留证据，不污染字段意图队列。 */
+    recordStructureConflicts(book, incarnation, conflicts, disk) {
+        if (!book || !conflicts?.length) return;
+        const index = disk ? indexBook(disk) : null;
+        for (const item of conflicts) {
+            const uid = Number(item.uid);
+            const field = item.fields?.[0] || 'order';
+            const target = index?.entries?.get(uid) || null;
+            const diskPresent = target ? Object.hasOwn(target.raw, field) : false;
+            sessions.conflicts.add({
+                book,
+                incarnation,
+                uid,
+                field,
+                fields: [...(item.fields || [field])],
+                seq: null,
+                local: structuredClone(item.local ?? null),
+                disk: diskPresent ? structuredClone(target.raw[field]) : null,
+                diskPresent,
+                origin: structuredClone(item.origins?.[field] ?? null),
+                originPresent: !!(item.origins && Object.hasOwn(item.origins, field)),
+                expectedTag: target?.tag || '',
+                staleIdentity: !!item.staleIdentity,
+                reason: item.reason || 'conflict',
+            });
+        }
+    },
+
+    /**
+     * 共用结构屏障：未确认核对 → 锁外只等本书 → 锁内复核 → 权威读 → 计划 → POST → 回读核对 → 锁外发布。
+     * 任何一步发现实例/意图/目标变了都取消；结果未知只保留票据与后置条件，绝不自动重放。
+     */
+    async runStructureOperation(ticket, planner) {
+        const empty = { changed: 0, changedUids: [], conflicts: [], receipts: [] };
+        if (!ticket?.book) return { ...empty, status: 'rejected', reason: 'ticket' };
+        const book = ticket.book;
+        if (deletedBooks.has(book)) return { ...empty, status: 'rejected', reason: 'deleted', book };
+
+        // 同书上一次结构操作结果未知：先只读核对，绝不重放
+        const pending = unconfirmedStructure.get(book);
+        if (pending) {
+            const check = await readBookFromDiskResult(book, { syncCache: false });
+            if (check.status === 'ok') {
+                const verdict = checkStructurePostcondition(pending.pending, check.data);
+                if (verdict === 'applied' || verdict === 'not-applied') {
+                    unconfirmedStructure.delete(book);
+                } else {
+                    toastr.warning('上一次结构操作结果仍未确认，请刷新核对后再继续');
+                    return { ...empty, status: 'unconfirmed', book };
+                }
+            } else if (check.status === 'missing') {
+                this.markBookDeleted(book);
+                toastr.warning(`世界书 "${book}" 已不存在`);
+                return { ...empty, status: 'cancelled', reason: 'missing', book };
+            } else {
+                toastr.warning('上一次结构操作结果仍未确认，请刷新核对后再继续');
+                return { ...empty, status: 'unconfirmed', book };
+            }
+        }
+
+        // 锁外：只等这本书自己的待写，别的书在途不挡
+        try {
+            if (useSessions) await this.flushBookSession(book, { waitForInflight: true });
+            else await this.flushPendingSave({ waitForInflight: true });
+        } catch {
+            toastr.error('条目尚未保存，操作已取消');
+            return { ...empty, status: 'cancelled', reason: 'flush', book };
+        }
+        if (useSessions) {
+            const session = this.sessionFor(book);
+            if (this.isStaleSession(session) || session.incarnation !== ticket.incarnation) {
+                return { ...empty, status: 'rejected', reason: 'session', book };
+            }
+            if (session.state === 'unverified') {
+                toastr.warning('上一笔保存结果未确认，请刷新核对后再操作');
+                return { ...empty, status: 'unverified', book };
+            }
+            if (session.intentCount() > 0 || session.state === 'failed' || session.state === 'orphan' || session.batch) {
+                toastr.error('条目尚未保存，操作已取消');
+                return { ...empty, status: 'cancelled', reason: 'dirty', book };
+            }
+        }
+
+        let outcome;
+        try {
+            outcome = await withWorldbookWriteLock(async () => {
+                const fail = (reason, status = 'cancelled') => ({ ...empty, status, reason, book });
+                if (!EntryWrites.stillOwned(ticket.token, { ignoreReservation: true })) return fail('token', 'rejected');
+                if (ticket.token.book !== book) return fail('book', 'rejected');
+                if (incarnationOf(book) !== ticket.incarnation) return fail('incarnation', 'rejected');
+                if (deletedBooks.has(book)) return fail('deleted', 'rejected');
+                if (contextEpoch !== ticket.epoch) return fail('epoch', 'rejected');
+                if (STATE.loadIntentId !== ticket.intentId) return fail('intent', 'rejected');
+                if (STATE.currentBookName !== book) return fail('current', 'rejected');
+                const context = getContext();
+                if ((context?.characterId ?? null) !== ticket.charId || (context?.groupId ?? null) !== ticket.groupId
+                    || (context?.chatId ?? null) !== ticket.chatId) return fail('context', 'rejected');
+                const session = useSessions ? sessions.get(book) : null;
+                if (useSessions) {
+                    if (!session || this.isStaleSession(session) || session.incarnation !== ticket.incarnation) return fail('session', 'rejected');
+                    if (ticket.instanceId != null && session.instanceId !== ticket.instanceId) return fail('instance', 'rejected');
+                    if (!session.canDoStructure()) return fail(session.state === 'unverified' ? 'unverified' : 'dirty');
+                }
+                const read = await readBookFromDiskResult(book, { syncCache: false });
+                if (read.status === 'missing') return fail('missing');
+                if (read.status === 'error') return { ...empty, status: 'failed', stage: 'read', error: read.error, book };
+                const disk = read.data;
+                let plan;
+                try { plan = planner(disk, ticket, session); }
+                catch (error) { return { ...empty, status: 'failed', stage: 'plan', error: String(error?.message || error), book }; }
+                if (!plan || plan.cancel) return { ...empty, status: 'cancelled', reason: plan?.cancel || 'plan', book };
+                const conflicts = plan.conflicts || [];
+                if (plan.nothingToWrite || !plan.data) {
+                    return { ...empty, status: conflicts.length ? 'conflict' : 'none', plan, disk, conflicts, receipts: plan.receipts || [], book };
+                }
+                const next = plan.data;
+                // 紧贴 POST 再核票据、实例与前提
+                if (!EntryWrites.stillOwned(ticket.token, { ignoreReservation: true })) return fail('token', 'rejected');
+                if (incarnationOf(book) !== ticket.incarnation || contextEpoch !== ticket.epoch
+                    || STATE.loadIntentId !== ticket.intentId || STATE.currentBookName !== book) return fail('changed', 'rejected');
+                if (useSessions) {
+                    const current = sessions.get(book);
+                    if (!current || current !== session || current.state === 'orphan' || current.incarnation !== ticket.incarnation) {
+                        return fail('session', 'rejected');
+                    }
+                }
+                // 计划之后、POST 之前再读一次：整书必须仍是计划所用的那份盘面。
+                // 外页在 GET 已取旧快照之后换了 UID / 同名导入 / 继续输入，这里都能看见并取消。
+                const recheck = await readBookFromDiskResult(book, { syncCache: false });
+                if (recheck.status === 'missing') return fail('missing');
+                if (recheck.status === 'error') return { ...empty, status: 'failed', stage: 'read', error: recheck.error, book };
+                if (stableStringify(recheck.data) !== stableStringify(disk)) {
+                    return { ...empty, status: 'cancelled', reason: 'changed', book };
+                }
+                // 锁内等待期间用户又输入了新的意图（或排了新批次）：取消，交给防抖按最新状态写，不偷偷执行旧计划
+                if (useSessions && (session.intentCount() > 0 || session.batch)) {
+                    return { ...empty, status: 'cancelled', reason: 'dirty', book };
+                }
+                const posted = await postBook(book, next);
+                if (posted.status === 'sent') {
+                    const back = await readBookFromDiskResult(book, { syncCache: false });
+                    if (back.status === 'ok' && (stableStringify(back.data) === stableStringify(next)
+                        || checkStructurePostcondition(plan.pending, back.data) === 'applied')) {
+                        return { status: 'written', plan, disk: back.data, conflicts, receipts: plan.receipts || [], changedUids: plan.changedUids || [], book };
+                    }
+                    unconfirmedStructure.set(book, { opId: ticket.opId, kind: ticket.kind, pending: plan.pending, baselineStable: plan.baselineStable || null });
+                    return { status: 'posted-unverified', plan, disk: back.status === 'ok' ? back.data : null, conflicts, receipts: plan.receipts || [], book };
+                }
+                if (posted.status === 'failed') return { ...empty, status: 'failed', stage: 'post', httpStatus: posted.httpStatus, book };
+                if (posted.status === 'not-sent') return { ...empty, status: 'failed', stage: 'not-sent', book };
+                // unknown：只读核对，不重放
+                const back = await readBookFromDiskResult(book, { syncCache: false });
+                if (back.status === 'ok' && checkStructurePostcondition(plan.pending, back.data) === 'applied') {
+                    return { status: 'written', plan, disk: back.data, conflicts, receipts: plan.receipts || [], changedUids: plan.changedUids || [], book };
+                }
+                unconfirmedStructure.set(book, { opId: ticket.opId, kind: ticket.kind, pending: plan.pending, baselineStable: plan.baselineStable || null });
+                return { status: 'unconfirmed', plan, disk: back.status === 'ok' ? back.data : null, conflicts, receipts: plan.receipts || [], book };
+            });
+        } catch (error) {
+            logger.error('结构操作失败', error);
+            toastr.error('操作失败，请重试');
+            return { ...empty, status: 'failed', stage: 'lock', error: String(error?.message || error), book };
+        }
+
+        // 锁外：结算结果与发布
+        if (outcome.status === 'written') {
+            if (outcome.conflicts?.length) this.recordStructureConflicts(book, ticket.incarnation, outcome.conflicts, outcome.disk);
+            const session = useSessions ? sessions.get(book) : null;
+            acceptBookSnapshot(book, outcome.disk);
+            if (session && !this.isStaleSession(session) && session.incarnation === ticket.incarnation) {
+                if (EntryWrites.stillOwned(ticket.token) && STATE.currentBookName === book) {
+                    await this.loadBook(book);
+                } else {
+                    session.observe(outcome.disk, session.beginRead());
+                }
+            }
+            const changed = (outcome.changedUids || []).length;
+            const conflicts = outcome.conflicts || [];
+            const status = conflicts.length ? (changed ? 'partial' : 'conflict') : (changed ? 'ok' : 'none');
+            // 兼容通知：锁外发一次，按结构 opId 去重；负载用最新已接受快照
+            const currentSession = useSessions ? sessions.get(book) : null;
+            const latest = currentSession?.lastAcceptedData?.() || outcome.disk;
+            if (changed && latest) {
+                try {
+                    await notifyBookUpdated(book, latest, {
+                        incarnation: incarnationOf(book),
+                        instanceId: currentSession?.instanceId ?? 0,
+                        batchId: 'structure-' + ticket.opId,
+                    });
+                } catch (error) {
+                    logger.warn('结构操作通知失败', { error: String(error?.message || error) });
+                }
+            }
+            return { ...outcome, status, changed, changedUids: outcome.changedUids || [], conflicts };
+        }
+        if (outcome.status === 'none' || outcome.status === 'conflict') {
+            if (outcome.conflicts?.length) this.recordStructureConflicts(book, ticket.incarnation, outcome.conflicts, outcome.disk);
+            return { ...outcome, status: outcome.conflicts?.length ? 'conflict' : 'none', changed: 0, changedUids: [], conflicts: outcome.conflicts || [] };
+        }
+        if (outcome.status === 'unconfirmed' || outcome.status === 'posted-unverified') {
+            toastr.warning('操作结果未确认，已保留核对信息；请刷新核对后再继续');
+        } else if (outcome.status === 'failed') {
+            toastr.error('操作失败，请重试');
+        }
+        return { ...empty, ...outcome, changed: 0, changedUids: [], conflicts: outcome.conflicts || [] };
+    },
+
     async addNewEntry() {
+        if (useSessions) {
+            const token = EntryWrites.capture();
+            if (!token) {
+                this.rejectEntryWrite('create-entry');
+                return false;
+            }
+            const ticket = this.structureTicket('create-entry', token);
+            const newEntry = {
+                comment: '新建条目', disable: false, content: '',
+                constant: true, key: [], order: 0, position: 0, depth: 4, probability: 100, selective: true,
+            };
+            const outcome = await this.runStructureOperation(ticket, disk => {
+                const plan = planCreateEntry(disk, newEntry);
+                return {
+                    data: { ...disk, entries: { ...(disk.entries || {}), [String(plan.uid)]: plan.entry } },
+                    pending: { kind: 'create-entry', expected: { uid: plan.uid, tag: plan.tag, snapshot: plan.snapshot } },
+                    changedUids: [plan.uid],
+                    conflicts: [],
+                };
+            });
+            return outcome.status === 'ok';
+        }
         const target = await this.settleBeforeStructureChange('create-entry');
         if (!target) return false;
 
@@ -1491,6 +1992,40 @@ export const Actions = {
 
     async deleteEntry(uid) {
         if (!confirm("确定要删除此条目吗？")) return false;
+        if (useSessions) {
+            const token = EntryWrites.capture();
+            if (!token) {
+                this.rejectEntryWrite('delete-entry');
+                return false;
+            }
+            const ticket = this.structureTicket('delete-entry', token);
+            const target = this.captureStructureEvidence([uid], token)[0] || null;
+            if (!target) {
+                toastr.error('删除未执行：世界书已变化，请刷新后重试');
+                return false;
+            }
+            const outcome = await this.runStructureOperation(ticket, disk => {
+                const plan = planDeleteEntries(disk, [target]);
+                if (!plan.ok) {
+                    return { conflicts: plan.failed.map(item => ({
+                        uid: item.uid, fields: ['content'], staleIdentity: true, reason: item.reason,
+                        local: null, origins: {},
+                    })), nothingToWrite: true };
+                }
+                return {
+                    data: plan.data,
+                    pending: { kind: 'delete-entry', expected: { uid: target.uid, tag: target.tag, snapshot: target.snapshot } },
+                    changedUids: plan.removed,
+                    conflicts: [],
+                };
+            });
+            if (outcome.status === 'ok') return true;
+            if (outcome.status === 'conflict' || outcome.status === 'none' || outcome.status === 'partial') {
+                toastr.error('删除未执行：世界书已变化，请刷新后重试');
+                logger.warn('删除被拒：条目身份或内容已变化', { book: ticket.book, uid });
+            }
+            return false;
+        }
         const target = await this.settleBeforeStructureChange('delete-entry');
         if (!target) return false;
         // 动手前记下这一条的身份：uid 可能在这期间被别的页面重新分配
@@ -1515,6 +2050,52 @@ export const Actions = {
     },
 
     async duplicateEntry(uid) {
+        if (useSessions) {
+            const token = EntryWrites.capture();
+            if (!token) {
+                this.rejectEntryWrite('duplicate-entry');
+                return false;
+            }
+            const ticket = this.structureTicket('duplicate-entry', token);
+            const source = this.captureStructureEvidence([uid], token)[0] || null;
+            if (!source) {
+                toastr.warning('这个条目已在别处被删除，复制未执行');
+                return false;
+            }
+            const outcome = await this.runStructureOperation(ticket, disk => {
+                const plan = planCopyEntry(disk, source);
+                if (!plan.ok) {
+                    return { conflicts: [{
+                        uid: source.uid, fields: ['content'], staleIdentity: true, reason: plan.reason,
+                        local: null, origins: {},
+                    }], nothingToWrite: true };
+                }
+                return {
+                    data: { ...disk, entries: { ...(disk.entries || {}), [String(plan.uid)]: plan.entry } },
+                    pending: {
+                        kind: 'copy-entry',
+                        expected: {
+                            copy: { uid: plan.uid, tag: plan.tag, snapshot: plan.snapshot },
+                            source: { uid: source.uid, tag: source.tag, snapshot: source.snapshot },
+                        },
+                    },
+                    changedUids: [plan.uid],
+                    conflicts: [],
+                };
+            });
+            if (outcome.status === 'ok') {
+                toastr.success("已复制条目");
+                return true;
+            }
+            if (outcome.status === 'conflict' || outcome.status === 'none' || outcome.status === 'partial') {
+                const reason = outcome.conflicts?.[0]?.reason;
+                if (reason === 'missing-target') toastr.warning('这个条目已在别处被删除，复制未执行');
+                else if (reason === 'stale-target' || reason === 'changed') toastr.warning('这个条目已被修改或 uid 被重新分配，复制未执行，请刷新后重试');
+                else toastr.error('复制未执行：世界书已变化');
+                logger.warn('复制被拒', { book: ticket.book, uid, reason });
+            }
+            return false;
+        }
         const target = await this.settleBeforeStructureChange('duplicate-entry');
         if (!target) return false;
         const original = target.entries.find(e => e.uid === uid);
@@ -1536,7 +2117,6 @@ export const Actions = {
         toastr.success("已复制条目");
         return true;
     },
-
     /**
      * 按上下文逻辑重排：位置分数 → order → uid。只动内存里的顺序，写盘单独一次。
      */
@@ -1572,7 +2152,46 @@ export const Actions = {
      * 不提前改共享列表——失败后共享状态没被污染，同一个弹窗再点一次会真的重新发请求。
      * token 是打开弹窗时取到的凭据，书被换掉就作废。
      */
-    async saveEntryOrder(token, orders = null) {
+    async saveEntryOrder(token, orders = null, groups = null) {
+        if (useSessions) {
+            const owned = token ? (EntryWrites.stillOwned(token) ? token : null) : EntryWrites.capture();
+            if (!owned) {
+                this.rejectEntryWrite('sort-modal-save');
+                return { ok: false, status: 'rejected', changed: 0, changedUids: [], conflicts: [] };
+            }
+            const frozen = Array.isArray(groups) && groups.length ? groups : this.captureSortGroups(owned);
+            const ticket = this.structureTicket('sort-modal-save', owned);
+            const outcome = await this.runStructureOperation(ticket, (disk, t, session) => {
+                const resolved = frozen.map(group => ({
+                    ...group,
+                    items: (group.items || []).map(member => ({
+                        ...member,
+                        evidence: this.resolveStructureEvidence(member.evidence, session),
+                    })),
+                }));
+                const plan = planSortGroups(disk, resolved, orders);
+                if (!plan.writes.size) {
+                    return { conflicts: plan.conflicts, receipts: plan.receipts, nothingToWrite: true, disk, groups: plan.groups };
+                }
+                return {
+                    data: applySessionWrites(disk, plan.writes, plan.keys),
+                    pending: { kind: 'field-changes', expected: { changes: plan.changes } },
+                    changedUids: [...plan.writes.keys()],
+                    conflicts: plan.conflicts,
+                    receipts: plan.receipts,
+                    groups: plan.groups,
+                };
+            });
+            if (outcome.status === 'failed' || outcome.status === 'rejected' || outcome.status === 'cancelled'
+                || outcome.status === 'unconfirmed' || outcome.status === 'posted-unverified') {
+                return {
+                    ok: false, status: outcome.status === 'unconfirmed' || outcome.status === 'posted-unverified' ? 'failed' : outcome.status,
+                    changed: 0, changedUids: [], conflicts: outcome.conflicts || [], book: owned.book,
+                };
+            }
+            await this.reportWriteOutcome({ ...outcome, book: owned.book }, { success: '排序已保存', none: '排序没有变化' });
+            return { ...outcome, ok: outcome.status === 'ok' || outcome.status === 'none' || outcome.status === 'partial', book: owned.book };
+        }
         const target = this.verifiedEntryTarget('sort-modal-save', token);
         if (!target) {
             this.rejectEntryWrite('sort-modal-save');
@@ -1594,7 +2213,54 @@ export const Actions = {
         return outcome;
     },
 
-    async batchSetExcludeRecursion(uids, value = true, token = null) {
+    async batchSetExcludeRecursion(uids, value = true, token = null, targets = null) {
+        if (useSessions) {
+            const owned = token ? (EntryWrites.stillOwned(token) ? token : null) : EntryWrites.capture();
+            if (!owned) {
+                this.rejectEntryWrite('batch-exclude-recursion');
+                throw new Error('这份列表已不是当前世界书的，未写入');
+            }
+            const frozen = Array.isArray(targets) && targets.length ? targets : this.captureStructureEvidence(uids, owned);
+            const ticket = this.structureTicket('batch-exclude-recursion', owned);
+            const outcome = await this.runStructureOperation(ticket, (disk, t, session) => {
+                const items = [];
+                for (const target of frozen) {
+                    const evidence = this.resolveStructureEvidence(target, session);
+                    if (!evidence) continue;
+                    const entry = session?.viewEntry(evidence.uid)
+                        || (owned.entries || []).find(item => Number(item?.uid) === Number(evidence.uid));
+                    items.push({
+                        uid: Number(evidence.uid),
+                        evidence,
+                        fields: { excludeRecursion: value },
+                        origins: { excludeRecursion: entry ? entry.excludeRecursion : undefined },
+                    });
+                }
+                const plan = planFieldChanges(disk, items);
+                if (!plan.writes.size) {
+                    return { conflicts: plan.conflicts, receipts: plan.receipts, nothingToWrite: true, disk };
+                }
+                return {
+                    data: applySessionWrites(disk, plan.writes, plan.keys),
+                    pending: { kind: 'field-changes', expected: { changes: plan.changes } },
+                    changedUids: [...plan.writes.keys()],
+                    conflicts: plan.conflicts,
+                    receipts: plan.receipts,
+                };
+            });
+            if (outcome.status === 'failed' || outcome.status === 'rejected' || outcome.status === 'cancelled'
+                || outcome.status === 'unconfirmed' || outcome.status === 'posted-unverified') {
+                if (outcome.status === 'rejected') throw new Error('这份列表已不是当前世界书的，未写入');
+                return {
+                    ok: false, status: outcome.status === 'unconfirmed' || outcome.status === 'posted-unverified' ? 'failed' : outcome.status,
+                    changed: 0, changedUids: [], conflicts: outcome.conflicts || [], book: owned.book,
+                };
+            }
+            await this.reportWriteOutcome({ ...outcome, book: owned.book }, { success: '已批量更新', none: '这些条目已经是目标状态' });
+            UI.renderGlobalStats();
+            uids.forEach(uid => UI.updateCardStatus(uid));
+            return { ...outcome, ok: outcome.status === 'ok' || outcome.status === 'none' || outcome.status === 'partial', book: owned.book };
+        }
         const target = this.verifiedEntryTarget('batch-exclude-recursion', token);
         if (!target) {
             this.rejectEntryWrite('batch-exclude-recursion');
@@ -1769,19 +2435,135 @@ export const Actions = {
         });
     },
 
+    /**
+     * 书级删除屏障（管理页删除、编辑器删除、随角色删除共用）：
+     * 预留只挡这一本的新写入 → 锁外等本书待写 → 锁内复核 → 删除 → 确认后才作废旧实例。
+     * 明确失败解除预留并保稿；结果未知先只读核对，核对不了保留预留等下次核对。
+     */
+    async deleteBookWithBarrier(book) {
+        if (!book) return { ok: false, stage: 'input', error: '没有指定世界书' };
+        // 上次删除结果未知：先只读核对，不重放删除。已生效结清一次，明确未生效允许重新发起。
+        if (pendingDeletes.has(book)) {
+            const check = await readBookFromDiskResult(book, { syncCache: false });
+            if (check.status === 'missing') {
+                pendingDeletes.delete(book);
+                this.markBookDeleted(book);
+                EntryWrites.releaseBook(book);
+                return { ok: true, confirmedMissing: true };
+            }
+            if (check.status !== 'ok') {
+                toastr.warning('上一次删除结果仍未确认，请刷新核对后再试');
+                return { ok: false, stage: 'unknown' };
+            }
+            // 权威读确认书还在：上次删除未生效，清除待核对，允许重新发起
+            pendingDeletes.delete(book);
+            EntryWrites.releaseBook(book);
+        }
+        if (EntryWrites.isReserved(book)) {
+            toastr.warning('这本书正在删除或等待核对，请稍后再试');
+            return { ok: false, stage: 'reserved' };
+        }
+        EntryWrites.reserveBook(book);
+        try {
+            // 确认时的目标版本：等待期间外部改动需重新确认（自己的待写字段不算外部改动）
+            let confirmBaseline = null;
+            let ownChanges = new Map();
+            if (useSessions) {
+                const beforeRead = await readBookFromDiskResult(book, { syncCache: false });
+                if (beforeRead.status === 'ok') confirmBaseline = beforeRead.data;
+                ownChanges = this.collectOwnPendingChanges(book);
+            }
+            // 锁外：只等这本书自己的待写
+            try {
+                if (useSessions) await this.flushBookSession(book, { waitForInflight: true });
+                else await this.flushPendingSave({ waitForInflight: true });
+            } catch {
+                EntryWrites.releaseBook(book);
+                toastr.error('条目尚未保存，删除已取消');
+                return { ok: false, stage: 'flush' };
+            }
+            if (useSessions) {
+                const session = this.sessionFor(book);
+                if (session.state === 'unverified') {
+                    EntryWrites.releaseBook(book);
+                    toastr.warning('上一笔保存结果未确认，请刷新核对后再删除');
+                    return { ok: false, stage: 'unverified' };
+                }
+                if (session.intentCount() > 0 || session.state === 'failed' || session.state === 'orphan' || session.batch) {
+                    EntryWrites.releaseBook(book);
+                    toastr.error('条目尚未保存，删除已取消');
+                    return { ok: false, stage: 'dirty' };
+                }
+            }
+            const result = await withWorldbookWriteLock(async () => {
+                if (!EntryWrites.isReserved(book)) return { ok: false, stage: 'reserved' };
+                if (deletedBooks.has(book)) return { ok: false, stage: 'deleted' };
+                if (useSessions) {
+                    const session = sessions.get(book);
+                    if (session && (session.state === 'unverified' || session.state === 'orphan'
+                        || session.intentCount() > 0 || session.batch)) {
+                        return { ok: false, stage: 'dirty' };
+                    }
+                }
+                if (confirmBaseline) {
+                    const nowRead = await readBookFromDiskResult(book, { syncCache: false });
+                    if (nowRead.status === 'ok' && externalChangeBetween(confirmBaseline, nowRead.data, ownChanges)) {
+                        return { ok: false, stage: 'changed' };
+                    }
+                }
+                let removed;
+                try {
+                    removed = await API.deleteWorldbook(book);
+                } catch (error) {
+                    const message = String(error?.message || error);
+                    // 明确 HTTP 失败：书还在，解除预留，可以重试
+                    if (/HTTP\s+\d{3}/.test(message)) return { ok: false, stage: 'delete', error: message };
+                    // 断线/超时：只读核对
+                    const check = await readBookFromDiskResult(book, { syncCache: false });
+                    if (check.status === 'missing') return { ok: true, confirmedMissing: true };
+                    if (check.status === 'ok') return { ok: false, stage: 'delete', error: message };
+                    pendingDeletes.set(book, { at: Date.now(), error: message });
+                    return { ok: false, stage: 'unknown', error: message };
+                }
+                if (removed === false) return { ok: false, stage: 'delete', error: '世界书不存在' };
+                return { ok: true };
+            });
+            if (result.ok) {
+                this.markBookDeleted(book);
+                EntryWrites.releaseBook(book);
+                pendingDeletes.delete(book);
+                if (STATE.currentBookName === book && STATE.debouncer) {
+                    clearTimeout(STATE.debouncer);
+                    STATE.debouncer = null;
+                }
+                return result;
+            }
+            if (result.stage !== 'unknown') {
+                EntryWrites.releaseBook(book);
+                if (result.stage === 'changed') toastr.warning('世界书在等待期间被改动，删除取消，请重新确认');
+                else if (result.stage === 'delete' && result.error) toastr.error('删除失败: ' + result.error);
+            } else {
+                // 结果未知：保留预留（挡这本书的新写入与旧凭据），直到权威读核对
+                EntryWrites.reserveBook(book);
+                toastr.warning('删除结果未确认，已保留核对信息；请刷新核对后再试');
+            }
+            return result;
+        } catch (error) {
+            EntryWrites.releaseBook(book);
+            return { ok: false, stage: 'delete', error: String(error?.message || error) };
+        }
+    },
+
     async deleteBookDirectly(bookName) {
         if (!confirm(`确定要永久删除世界书 "${bookName}" 吗？`)) return;
         if (bookOperation) return toastr.warning('上一个世界书操作还没完成');
         bookOperation = 'delete';
         try {
-            // 先作废这本书的挂起加载与写权：迟到的读回不能再把它授权回可编辑
-            this.markBookDeleted(bookName);
-            if (STATE.currentBookName === bookName && STATE.debouncer) {
-                clearTimeout(STATE.debouncer);
-                STATE.debouncer = null;
+            const result = await this.deleteBookWithBarrier(bookName);
+            if (!result.ok) {
+                if (result.stage !== 'unknown') toastr.error('删除失败: ' + (result.error || '世界书不存在'));
+                return;
             }
-            const removed = await withWorldbookWriteLock(() => API.deleteWorldbook(bookName));
-            if (removed === false) throw new Error('世界书不存在');
             // 删除对应的元数据条目
             if (STATE.metadata[bookName]) {
                 delete STATE.metadata[bookName];
@@ -1790,9 +2572,6 @@ export const Actions = {
             await this.refreshAllContext();
             STATE.isManageDirty = true;
             UI.renderManageView();
-        } catch (e) {
-            this.reviveBook(bookName);
-            toastr.error("删除失败: " + e.message);
         } finally {
             bookOperation = null;
         }
@@ -1845,30 +2624,108 @@ export const Actions = {
     async actionHandleImport(file, target) {
         if (!file) return;
         try {
+            // 先校验文件和 UID，再冻结目标与 updateRegex 选择
             const content = importWorldbook(JSON.parse(await file.text()));
             const name = target ?? prompt('请输入导入后的世界书名称:', file.name.replace(/\.(json|wb)$/i, ''));
             if (!name) return;
-            if (target || (await API.getAllBookNames()).includes(name)) {
-                const { confirmed, updateRegex } = await confirmBookUpdate(
-                    name, file.name, Object.hasOwn(content.extensions || {}, BUNDLE_KEY));
-                if (!confirmed) return;
-                await this.flushPendingSave({ waitForInflight: true });
-                // 覆盖导入是同一个名字的新实例：旧会话的起点与草稿不能继承到新条目上
-                this.reviveBook(name);
-                EntryWrites.invalidate();
-                await updateBook(name, existing => {
-                    const updated = { ...existing, entries: content.entries };
-                    return updateRegex ? writeBundle(updated, readBundle(content)) : updated;
-                });
-            } else {
-                await this.flushPendingSave({ waitForInflight: true });
-                // 新书导入和条目写入排在同一条队列上，避免并发读改写互相覆盖
-                await withWorldbookWriteLock(() => saveBookChecked(name, content));
-                await getContext().updateWorldInfoList();
+            const isOverwrite = !!target || (await API.getAllBookNames()).includes(name);
+            let updateRegex = false;
+            if (isOverwrite) {
+                const confirmFn = this.confirmBookUpdate ?? confirmBookUpdate;
+                const answer = await confirmFn(name, file.name, Object.hasOwn(content.extensions || {}, BUNDLE_KEY));
+                if (!answer?.confirmed) return;
+                updateRegex = !!answer.updateRegex;
+            }
+            // 进入的条目逐一换全新唯一标记，不信导入旧标；旧顶层表只透传
+            const entries = rekeyEntries(content.entries);
+            // 锁外：只等这本书自己已经在途的写入结束。未发出的旧草稿不 flush——
+            // 覆盖导入是同一名字的新实例，旧草稿要原样进冲突箱（orphan），不能写进新书。
+            try {
+                if (useSessions) {
+                    const session = sessions.get(name);
+                    const flight = session ? flightFor(session) : null;
+                    if (flight) await flight.promise;
+                } else {
+                    await this.flushPendingSave({ waitForInflight: true });
+                }
+            } catch {
+                // 在途那笔已按原书结算；结果未知留给旧会话的核对，不挡新实例
+            }
+            const result = await withWorldbookWriteLock(async () => {
+                const read = await readBookFromDiskResult(name, { syncCache: false });
+                if (read.status === 'error') return { ok: false, stage: 'read', error: read.error };
+                if (read.status === 'ok') {
+                    const existing = read.data;
+                    const updated = { ...existing, entries };
+                    const next = updateRegex ? writeBundle(updated, readBundle(content)) : updated;
+                    const pending = {
+                        kind: 'import-overwrite',
+                        expected: {
+                            entriesStable: stableStringify(next.entries),
+                            extensionsStable: stableStringify(next.extensions || {}),
+                        },
+                        baselineStable: stableStringify(existing),
+                    };
+                    const posted = await postBook(name, next);
+                    if (posted.status === 'sent') {
+                        const back = await readBookFromDiskResult(name, { syncCache: false });
+                        if (back.status === 'ok' && stableStringify(back.data) === stableStringify(next)) {
+                            return { ok: true, data: back.data };
+                        }
+                        unconfirmedStructure.set(name, { opId: ++structureOpSeq, kind: 'import-overwrite', pending });
+                        return { ok: false, stage: 'unconfirmed' };
+                    }
+                    if (posted.status === 'failed') return { ok: false, stage: 'post', error: `HTTP ${posted.httpStatus}` };
+                    if (posted.status === 'not-sent') return { ok: false, stage: 'post', error: posted.error };
+                    const back = await readBookFromDiskResult(name, { syncCache: false });
+                    if (back.status === 'ok' && stableStringify(back.data) === stableStringify(next)) {
+                        return { ok: true, data: back.data };
+                    }
+                    if (back.status === 'ok' && checkStructurePostcondition(pending, back.data) === 'not-applied') {
+                        return { ok: false, stage: 'post', error: '写入未生效' };
+                    }
+                    unconfirmedStructure.set(name, { opId: ++structureOpSeq, kind: 'import-overwrite', pending });
+                    return { ok: false, stage: 'unconfirmed' };
+                }
+                // 新书导入：写前不存在，按新建处理
+                const pending = { kind: 'import-new', expected: { entriesStable: stableStringify(entries) } };
+                const data = { ...content, entries };
+                const posted = await postBook(name, data);
+                if (posted.status === 'sent') {
+                    const back = await readBookFromDiskResult(name, { syncCache: false });
+                    if (back.status === 'ok' && stableStringify(back.data) === stableStringify(data)) {
+                        return { ok: true, data: back.data, isNew: true };
+                    }
+                    unconfirmedStructure.set(name, { opId: ++structureOpSeq, kind: 'import-new', pending });
+                    return { ok: false, stage: 'unconfirmed' };
+                }
+                if (posted.status === 'failed') return { ok: false, stage: 'post', error: `HTTP ${posted.httpStatus}` };
+                if (posted.status === 'not-sent') return { ok: false, stage: 'post', error: posted.error };
+                const back = await readBookFromDiskResult(name, { syncCache: false });
+                if (back.status === 'ok' && stableStringify(back.data) === stableStringify(data)) {
+                    return { ok: true, data: back.data, isNew: true };
+                }
+                unconfirmedStructure.set(name, { opId: ++structureOpSeq, kind: 'import-new', pending });
+                return { ok: false, stage: 'unconfirmed' };
+            });
+            if (!result.ok) {
+                if (result.stage === 'unconfirmed') toastr.warning('导入结果未确认，已保留核对信息；请刷新核对后再继续');
+                else toastr.error(`${target ? '更新' : '导入'}失败: ${result.error || '写入未确认'}`);
+                return;
+            }
+            // 确认成功后才换代：一次 revive，旧会话进冲突箱，新实例从 1 开始
+            this.reviveBook(name);
+            acceptBookSnapshot(name, result.data);
+            notifyBookUpdated(name, result.data, {
+                incarnation: incarnationOf(name),
+                instanceId: sessions.get(name)?.instanceId ?? 0,
+                batchId: 'import-' + structureOpSeq,
+            }).catch(() => {});
+            if (result.isNew) {
+                try { await getContext().updateWorldInfoList(); } catch {}
                 requestRegexSync();
             }
             toastr.success(`${target ? '更新' : '导入'}成功: ${name}`);
-            this.reviveBook(name);
             STATE.isManageDirty = true;
             await this.refreshAllContext();
             await this.loadBook(name);
@@ -1952,12 +2809,21 @@ export const Actions = {
         const name = prompt("请输入新世界书名称:");
         if (!name) return;
         if (STATE.allBookNames.includes(name)) return toastr.warning("该名称已存在");
+        if (bookOperation) return toastr.warning('上一个世界书操作还没完成');
+        bookOperation = 'create';
         try {
-            await API.createWorldbook(name);
+            // 锁内查重：不靠旧列表，权威读确认名称确实不存在才建
+            await withWorldbookWriteLock(async () => {
+                const read = await readBookFromDiskResult(name, { syncCache: false });
+                if (read.status === 'ok') throw new Error('该名称已存在');
+                if (read.status === 'error') throw new Error('无法确认名称是否可用：' + read.error);
+                await API.createWorldbook(name);
+            });
             this.reviveBook(name);
             await this.refreshAllContext();
             await this.loadBook(name);
         } catch (e) { toastr.error("创建失败: " + e.message); }
+        finally { bookOperation = null; }
     },
 
     async actionDelete() {
@@ -1973,23 +2839,14 @@ export const Actions = {
         if (!confirm(`确定要永久删除世界书 "${book}" 吗？`)) return;
         bookOperation = 'delete';
         try {
-            try {
-                await this.flushPendingSave({ waitForInflight: true });
-            } catch {
-                toastr.error('条目尚未保存，删除已取消');
+            const result = await this.deleteBookWithBarrier(book);
+            if (!result.ok) {
+                if (result.stage === 'flush' || result.stage === 'dirty') toastr.error('条目尚未保存，删除已取消');
+                else if (result.stage === 'unverified') toastr.warning('上一笔保存结果未确认，请刷新核对后再删除');
+                else if (result.stage === 'delete' && result.error) toastr.error('删除失败: ' + result.error);
                 return;
             }
-            if (!EntryWrites.stillOwned(target) || STATE.currentBookName !== book) {
-                toastr.warning('世界书已切换，删除取消');
-                return;
-            }
-            this.markBookDeleted(book);
-            await withWorldbookWriteLock(() => API.deleteWorldbook(book));
             await this.refreshAllContext();
-            await this.init();
-        } catch (e) {
-            this.reviveBook(book);
-            toastr.error("删除失败: " + e.message);
         } finally {
             bookOperation = null;
         }
@@ -2011,8 +2868,18 @@ export const Actions = {
 
         bookOperation = 'rename';
         try {
+            // 确认时的目标版本：等待期间外部改动需重新确认
+            let confirmBaseline = null;
+            let ownChanges = new Map();
+            if (useSessions) {
+                const beforeRead = await readBookFromDiskResult(book, { syncCache: false });
+                if (beforeRead.status === 'ok') confirmBaseline = beforeRead.data;
+                ownChanges = this.collectOwnPendingChanges(book);
+            }
+            // 锁外：只等这本书自己的待写
             try {
-                await this.flushPendingSave({ waitForInflight: true });
+                if (useSessions) await this.flushBookSession(book, { waitForInflight: true });
+                else await this.flushPendingSave({ waitForInflight: true });
             } catch {
                 toastr.error('条目尚未保存，重命名已取消');
                 return;
@@ -2021,9 +2888,38 @@ export const Actions = {
                 toastr.warning('世界书已切换，重命名取消');
                 return;
             }
-            await withWorldbookWriteLock(() => API.renameWorldbook(book, newName));
-            this.reviveBook(book);
-            EntryWrites.invalidate();
+            // 锁内：目标名权威查重 → 确认时的旧书版本对照 → 改名的读写删一体结果
+            const result = await withWorldbookWriteLock(async () => {
+                const check = await readBookFromDiskResult(newName, { syncCache: false });
+                if (check.status === 'ok') return { ok: false, stage: 'target-exists' };
+                if (check.status === 'error') return { ok: false, stage: 'target-check', error: check.error };
+                if (confirmBaseline) {
+                    const nowRead = await readBookFromDiskResult(book, { syncCache: false });
+                    if (nowRead.status === 'ok' && externalChangeBetween(confirmBaseline, nowRead.data, ownChanges)) {
+                        return { ok: false, stage: 'changed' };
+                    }
+                }
+                try {
+                    const renamed = await API.renameWorldbook(book, newName);
+                    if (renamed === true) return { ok: true };
+                    if (renamed === false) return { ok: false, stage: 'read-old', error: '世界书不存在' };
+                    return renamed;
+                } catch (error) {
+                    return { ok: false, stage: 'rename', error: String(error?.message || error) };
+                }
+            });
+            if (!result?.ok) {
+                if (result?.stage === 'target-exists') toastr.warning('目标名称已存在');
+                else if (result?.stage === 'changed') toastr.warning('世界书在等待期间被改动，重命名取消，请重新确认');
+                else if (result?.stage === 'target-check') toastr.error('无法确认目标名称是否可用，重命名取消');
+                else toastr.error('重命名失败: ' + (result?.error || '未知错误')
+                    + (result?.oldExists || result?.newExists
+                        ? `（旧名${result.oldExists ? '仍在' : '已不存在'}，新名${result.newExists ? '已生成' : '未生成'}）` : ''));
+                return;
+            }
+            // 成功：新名是独立实例；旧名失效并作废
+            this.reviveBook(newName);
+            this.markBookDeleted(book);
             await this.refreshAllContext();
             await this.loadBook(newName);
         } catch (e) { toastr.error("重命名失败: " + e.message); }
@@ -2069,8 +2965,13 @@ export const Actions = {
 
              if (bookName) {
                  UI.showDeleteWbConfirmModal(bookName, async () => {
-                     this.markBookDeleted(bookName);
-                     await API.deleteWorldbook(bookName);
+                     const result = await this.deleteBookWithBarrier(bookName);
+                     if (result?.ok) {
+                         await this.refreshAllContext();
+                     } else if (result?.stage === 'delete' && result.error) {
+                         toastr.error('删除失败: ' + result.error);
+                     }
+                     return result?.ok === true;
                  }, async () => {
                      await this.saveGlobalConfig({ deleteWbWithChar: false });
                      if (STATE.currentView === 'manage') UI.renderManageView();

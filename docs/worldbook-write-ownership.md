@@ -2,14 +2,15 @@
 
 本页枚举本插件面板里所有会改写世界书的入口，写明每个入口从哪拿书名、过哪道校验、最后落到哪个原生调用。目的是让「同一份列表只能写回它自己那本书」这件事可核对，而不是靠逐个按钮打补丁。
 
-校验只有一处：`worldbook-write-guard.js`。它记录当前已验证的 `{书名, 列表引用, 版本号}`：
+校验只有一处：`worldbook-write-guard.js`。它记录当前已验证的 `{书名, 列表引用, 版本号, 书实例代次}`：
 
-- `beginLoad(book)`：`loadBook` 在第一个 await 之前调用，旧列表立即失去写权。
-- `finishLoad(book, entries)`：读回条目、复核意图、重排完成之后调用，这一份列表才获得写权。
-- `abandonLoad()`：意图过期、面板关闭、加载失败、删书时调用，写权保持为空。
+- `beginLoad(book, { incarnation })`：`loadBook` 在第一个 await 之前调用，旧列表立即失去写权；凭据带上实例代次。
+- `finishLoad(book, entries, { incarnation })`：读回条目、复核意图、重排完成之后调用，这一份列表才获得写权。
+- `abandonLoad()` / `invalidate()`：意图过期、面板关闭、加载失败、删书时调用，写权保持为空。
+- `invalidateBook(book)`：只作废指定书（管理页删乙书不撤销甲书的凭据）；`reserveBook/releaseBook/isReserved` 是书级操作（删除/改名/覆盖导入）的预留，预留期间拿不到这本书的新凭据，别的书不受影响。
 - `capture()` / `stillOwned(token)` / `ownsBook(book)`：写入方取凭据与复核。
 
-`Actions.verifiedEntryTarget(origin, token)` 是唯一的取凭据点：凭据必须对应同一版本、`STATE.entries` 仍是那份数组、`canEditEntries()` 仍成立、目标书没被删；`Actions.commitEntries()` / `flushPendingSave()` 在真正落盘前再核一次。
+`Actions.verifiedEntryTarget(origin, token)` 是条目写入唯一的取凭据点：凭据必须对应同一版本、`STATE.entries` 仍是那份数组、`canEditEntries()` 仍成立、目标书没被删；`Actions.commitEntries()` / `flushPendingSave()` 在真正落盘前再核一次。
 
 ## 落盘方式：权威读取 + 三方字段合并 + 受检写入
 
@@ -96,11 +97,24 @@
 - 会话回收：干净会话按 TTL（30 分钟）+ LRU（8 本）淘汰；当前面板正在编辑的那本书被钉住不回收，万一会话仍丢了，会用面板实际显示的列表恢复观测。脏/失败/未确认/有批次的一律不静默淘汰。
 - 本插件确认删除或覆盖导入一本书时，该书的会话立即作废（未结草稿转成孤立草稿）、实例代号递增、迟到回执作废；同名新建是另一个实例，不继承旧意图与旧起点。完整实例识别仍留给阶段 B。
 
-## R9-B1 / B1.1 已接通与未接通（单独不能放行）
+## R9-B2：书实例先于 UID、共用结构屏障、书级操作
 
-已接通：条目自身标记的读入与判定、行列身份证据与弹窗目标冻结、会话字段写入的按 UID 计划与按字段结算、身份拒绝后的高 seq 草稿隔离、写后核对与未确认恢复共用同一份身份预期、严格 uid/键校验与实际写入键一致性、`saveEntryDiff` 与非会话入口复用同一套规则、冲突草稿的最小证据与可序列化只读导出。
+**书实例（incarnation）**：每本书有实例代次 `incarnationOf(book)`，`sessionFor(book)` 按它建会话；`beginLoad/finishLoad` 与所有票据都带它。`sessionFlights` 存 `{ session, promise }`，旧实例的 Promise 不得阻塞或清掉同名新实例的 flight。`markBookDeleted(book)` 只作废这一本：旧会话标 orphan（草稿留冲突箱，reason `book-deleted`）、代次 +1、`EntryWrites.invalidateBook(book)`、摘宿主缓存、清该书的加载意图；`reviveBook(book)` 作废旧会话并换代、清未确认票据。同名重建/导入覆盖是另一个实例，旧意图、旧起点、迟到回执都不继承。
 
-未接通（按实施单留给 B2/B3）：新建 / 复制 / 删除的锁内结构屏障与目标冻结、排序弹窗与批量的组级原子性、删书 / 改名 / 导入覆盖的实例换代、随机组与快照的目标复核、弹窗打开基准与正则联动。现有结构入口仍按原 uid + 指纹路径工作，B1 的字段写链不能单独作为可上线版本。
+**有效权威读区分缺书/失败**：`readBookFromDiskResult(name)` 返回 `{status:'ok'|'missing'|'error', data, error}`；只有权威读明确 404 才是 missing，超时/坏 JSON/非 2xx 都是 error。load 时 missing → `markBookDeleted`；error → 不观测、不写缓存、不授写权，旧会话与待写保留，缓存只配临时只读展示；ok 时先做疑似整体替换判定（`isSuspectedReplacement`：旧书有非空标记集合而新书没有任何旧标记、身份结构明显换了才换代；单条变化/丢标/表丢失/普通重载不算），疑似替换只换一次代后重读观测。
+
+**共用结构屏障**：新建/复制/删除/排序/批量/整表重排都走 `runStructureOperation(ticket, planner)`：
+1. 同书有未确认结构操作 → 先只读核对，已生效结清一次、明确未生效允许重新发起、证据不足继续阻止；绝不重放。
+2. 锁外只等本书自己的待写（`flushBookSession` / legacy `flushPendingSave`），别的书在途不挡。
+3. 锁内复核票据（token、书、incarnation、上下文版本、加载意图、当前会话实例）→ 权威读 → 计划（`planCreateEntry/planCopyEntry/planDeleteEntries/planFieldChanges/planSortGroups`）→ **紧贴 POST 前再读一次权威盘面**，整书必须仍是计划所用的那份，否则取消 → `postBook` → 回读核对。
+4. 锁内不调 notify/acceptBookSnapshot/loadBook/UI；锁外按结果发布会话、缓存、面板，并补一次按 opId 去重的兼容通知。
+5. 结果未知（断线/超时）或 2xx 后核对不到 → 保留原 opId、目标与后置条件在 `unconfirmedStructure`，后续操作先只读核对；刷新/load 的权威读核实后结清或允许重新发起，不因 TTL/关面板/只有缓存解除。
+
+**目标证据**：`captureStructureEvidence(uids, token)` 冻结每行的 uid、实际键、标记及唯一性、整条持久内容快照（`entrySnapshot`，含非展示字段）；删除/复制要求身份与完整快照都匹配，旧 UID 只换非展示字段也取消。`captureSortGroups(token)` 在弹窗打开时冻结各组成员、分组键（位置 + @D 深度）与原 order；保存按组为原子单位，同组任一成员身份/成员集合/order 冲突则整组不写，独立组照写，跨组按组报部分。批量不可递归逐项回执，部分成功按项报告，冲突进草稿箱。
+
+**书级操作**：`deleteBookWithBarrier(book)`（管理页删除、编辑器删除、随角色删除共用）先预留这本书 → 等本书待写 → 锁内确认时版本对照（等待期间外部改动需重新确认；自己的待写不算外部改动）→ 删除 → 确认后才作废旧实例；明确失败解除预留并保稿；结果未知先只读核对，核对不了保留预留。新建/改名目标名在锁内权威查重；`renameWorldbook` 返回 `{ok, stage, error, oldExists, newExists}`（写新并读回核对后才删旧；删前复核旧书；部分成功保留可用副本并如实报告两名状态，不自动删副本/重跑）。导入先校验文件与 UID，再冻结目标与 updateRegex 选择；覆盖导入只换代一次，进入的条目逐一换全新标记，旧顶层表只透传；旧草稿留冲突箱，不写进新书。
+
+**未接通（留给 B3）**：弹窗打开基准与 B3 目标复核、随机组/快照/配套正则的操作目标核对、冲突差异 UI。旧引擎只留隔离对照。
 
 ## 写入结果：区分全成、部分、冲突、失败、未写入
 
@@ -159,12 +173,12 @@
 | 未落盘的编辑被切走 | `Actions.flushPendingSave` | 已登记的书与快照 | 先摘下待写、失败放回可重试 | 立即 `saveEntryDiff` |
 | 正文弹窗保存 | `Actions.applyEntryDraft` | 打开弹窗时的书 | 打开时取凭据，提交时一次校验正文与关键词 | 字段合并；失效时弹窗保持打开、草稿不丢 |
 | 页头「按上下文逻辑重排」 | `Actions.sortByPriority` | 取凭据时登记的书 | 取凭据 + 落盘前复核 | 改前快照 + 字段合并 |
-| 分组排序弹窗「保存」 | `Actions.saveEntryOrder(token, orders)` | 打开弹窗时的书 | 打开时 `capture()`，保存时 `stillOwned(token)` | 拖动只改弹窗私有副本；确认时从已确认基线算出新列表再落盘，共享列表在成功后才按磁盘重载 |
-| 列表拖拽重排 | `Actions.reorderEntry` | 取凭据时登记的书 | 取凭据 + 落盘前复核 | 同上，副本上换位后再合并 |
-| 新建条目 | `Actions.addNewEntry` | 动手前抓的凭据 | flush 后复核；写盘前队列里再核 `stillOwned` | `API.createEntry`（uid 取磁盘最大 +1），仅在仍持有写权时重读 |
-| 删除条目 | `Actions.deleteEntry(uid)` | 同上 | 同上 + 条目身份核对 | `API.deleteEntries` 带身份删除，身份不符拒写并提示 |
-| 复制条目 | `Actions.duplicateEntry(uid)` | 同上 | 同上 + 条目身份核对 | `API.copyEntry`（uid 取磁盘最大 +1），来源过期拒写 |
-| 批量「一键启用不可递归」 | `Actions.batchSetExcludeRecursion(uids, true, token)` | 打开警告弹窗时的书 | 打开时 `capture()`，提交时 `stillOwned(token)` | 副本上算改动再合并；失败不污染共享列表，弹窗保留可重试 |
+| 分组排序弹窗「保存」 | `Actions.saveEntryOrder(token, orders, groups)` | 打开弹窗时的书 | 打开时 `capture()` 并 `captureSortGroups(token)` 冻结各组成员/位置深度/原 order；锁内复核票据与组 | 按组原子计划（同组任一成员冲突整组不写），独立组照写，跨组报部分 |
+| 列表拖拽重排 | `Actions.reorderEntry` | 取凭据时登记的书 | 取凭据 + 结构屏障 | 字段差异计划，副本上换位后再合并 |
+| 新建条目 | `Actions.addNewEntry` | 动手前抓的凭据 | 结构屏障（等本书 flush → 锁内复核 → 权威读 → POST 前复核） | `planCreateEntry`：uid 取锁内磁盘最大 +1、全新标记，写后核对 UID+标记+内容 |
+| 删除条目 | `Actions.deleteEntry(uid)` | 同上 | 同上 + `captureStructureEvidence` 冻结身份与整条持久快照 | `planDeleteEntries`：身份或快照不符拒写，只删目标、旧表原样 |
+| 复制条目 | `Actions.duplicateEntry(uid)` | 同上 | 同上 + 冻结来源证据 | `planCopyEntry`：新 UID + 全新标记，来源过期拒写 |
+| 批量「一键启用不可递归」 | `Actions.batchSetExcludeRecursion(uids, true, token, targets)` | 打开警告弹窗时的书 | 打开时 `capture()` 并冻结每个目标证据；提交时复核票据 | 逐项回执（`planFieldChanges`），部分成功按项报告，冲突进草稿箱，弹窗保留可重试 |
 
 失败表现统一为：不落盘、不排队保存，弹出「世界书正在加载，完成后再操作」或「这份列表已不是当前世界书的，未写入磁盘」，并在插件日志里记一条带 `origin` 的 warn。卡片输入框的拒绝是静默的，避免打字时反复弹提示。防抖保存失败时保留改前快照与待写列表，可以再次 `flushPendingSave()` 重试，不会静默丢编辑。
 
@@ -172,11 +186,13 @@
 
 | 入口 | 代码 | 目标书 | 校验 | 落盘 |
 | --- | --- | --- | --- | --- |
-| 编辑页菜单「重命名世界书」 | `Actions.actionRename` | 确认前锁定的书 | 确认前取凭据；flush 期间被换书即取消；书级操作单飞 | `API.renameWorldbook` |
-| 编辑页菜单「删除世界书」 | `Actions.actionDelete` | 同上 | 同上 | `API.deleteWorldbook` |
-| 管理页直接删书 | `Actions.deleteBookDirectly(book)` | 列表项上的书名 | `markBookDeleted()` 撤销挂起加载与写权 | `API.deleteWorldbook` |
+| 编辑页菜单「重命名世界书」 | `Actions.actionRename` | 确认前锁定的书 | 确认前取凭据；等本书待写；锁内目标名查重 + 确认时版本对照；`API.renameWorldbook` 返回 `{ok, stage, oldExists, newExists}` | 写新并核对后才删旧；成功旧名失效、新名独立 |
+| 编辑页菜单「删除世界书」 | `Actions.actionDelete` | 同上 | 走 `deleteBookWithBarrier` | `API.deleteWorldbook` |
+| 管理页直接删书 | `Actions.deleteBookDirectly(book)` | 列表项上的书名 | 走 `deleteBookWithBarrier` | 同上 |
+| 随角色删除世界书 | `registerCharDeleteListener` | 角色绑定/主书 | 走 `deleteBookWithBarrier`；弹窗等结果再关闭 | 同上 |
 | 换角色 / 群 / 聊天 | `Actions.handleContextSwitch` | 当前书 | `contextEpoch` 递增，撤销旧写权与统计，再按新身份重读 | 不直接写；编辑需重新验证后才启用 |
-| 导入新书 / 更新已有书 | `Actions.actionHandleImport` | 用户选定的书名 | 先 flush；确认框 | `saveBookChecked` / `updateBook`（锁内权威读） |
+| 新建世界书 | `Actions.actionCreateNew` | 用户输入的书名 | 锁内权威读确认名称不存在 | `API.createWorldbook` |
+| 导入新书 / 更新已有书 | `Actions.actionHandleImport` | 用户选定的书名 | 先校验文件与 UID，确认框冻结 updateRegex；锁外等本书在途；锁内权威读、导入旧标全部换新；结果未知先隔离 | `postBook` + 回读核对；确认成功后一次 `reviveBook` |
 | 条目快照保存与恢复 | `worldbook-snapshots.js` | 对话打开时的书名 | `updateBook` 锁内权威读取，只改自己的扩展块 | `saveBookChecked` |
 | 随机组保存 | `worldbook-random.js` | 打开弹窗时的书名 | 同上（组成员变化会拒绝并要求重开） | `saveBookChecked` |
 | 配套正则编辑/联动 | `worldbook-regex.js` | 显式书名 | 同上 | `saveBookChecked` |
@@ -217,4 +233,4 @@
 
 本机 st-lab 原生回归（真实面板 + 原生接口 + 磁盘哈希回读，baseline / cloud 两种模式）：`st-lab/tools/dogg-p0-repro.mjs` 的 `r7-1..r7-4` 覆盖首笔失败、快照/随机组/正则覆盖、uid 复用、排序与批量部分冲突；`r8-1..r8-3` 覆盖同一条目连续编辑三组、uid 复用后五个字段与控制组、排序与批量在原弹窗重试；`r9-1..r9-12` 覆盖切书往返、在途续写、外部更新、冲突草稿、回读失败、慢请求、迟到读；`r9-a2-*` 覆盖本轮的展示起点、迟到核对与缓存回退；`r1..r5` 覆盖等待保存后切书、跨书快速保存、双页面并发、保存失败与连续操作、旧数据兼容；另有 390px 触屏编辑。
 
-未验：宿主机无 CAS 时的读写间隙竞态（见上一节，需要宿主事务支持）；真实第三方插件同书并写；双重正则与切卡撤销；移动端拖拽手势；外部以「删除后重建」方式复用 uid 且两边都没有真实标记时，完全同名同内容重建在客户端无法证明连续性（单列为边界；一旦有任一持久字段变化或换标即拒写保稿）。B1.1 的结构入口（新建/复制/删除/排序/批量/删书改名导入）仍按旧路径工作，未做本轮身份复核。索引仍会为每条序列化整条内容，observe 与核对各自建一次索引；本轮不合并快照复用，性能对照留到 C。
+未验：宿主机无 CAS 时的读写间隙竞态（见上一节，需要宿主事务支持）；真实第三方插件同书并写；双重正则与切卡撤销；移动端拖拽手势；外部以「删除后重建」方式复用 uid 且两边都没有真实标记时，完全同名同内容重建在客户端无法证明连续性（单列为边界；一旦有任一持久字段变化或换标即拒写保稿）。B2 的屏障与书级操作已在合成测试覆盖（`tests/r9b2-structure.test.mjs`、`tests/r9b2-barrier.test.mjs`、`tests/r9b2-api-rename.test.mjs`），真实 Chromium 双页与原生接口回归待 DOGG 验收；B3（弹窗基准、随机组/快照/正则目标复核、冲突差异 UI）未接通。索引仍会为每条序列化整条内容，observe 与核对各自建一次索引；本轮不合并快照复用，性能对照留到 C。

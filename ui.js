@@ -1940,6 +1940,8 @@ export const UI = {
             'before_author_note': '作者注释之前', 'after_author_note': '作者注释之后', 'at_depth': '@D'
         };
 
+        // 打开时冻结各组成员、位置/深度与原 order：保存时只认这份基准，不拿最新列表重算
+        const frozenGroups = Actions.captureSortGroups(writeToken);
         const sortedEntries = [...STATE.entries].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
         sortedEntries.forEach(entry => {
             const posInt = typeof entry.position === 'number' ? entry.position : 1;
@@ -2021,14 +2023,15 @@ export const UI = {
         overlay.querySelector('#wb-sort-close').onclick = disposeModal;
         overlay.querySelector('#wb-sort-cancel').onclick = disposeModal;
         overlay.querySelector('#wb-sort-save').onclick = async () => {
-            const outcome = await Actions.saveEntryOrder(writeToken, orderMap);
+            const outcome = await Actions.saveEntryOrder(writeToken, orderMap, frozenGroups);
             if (!outcome) {
                 // 凭据失效：弹窗留着，用户可以关掉重新打开
                 toastr.warning('这本世界书已经切换或更新，排序未保存');
                 return;
             }
-            if (outcome.status === 'failed' || outcome.status === 'rejected') {
+            if (outcome.status === 'failed' || outcome.status === 'rejected' || outcome.status === 'unconfirmed' || outcome.status === 'cancelled') {
                 if (outcome.status === 'failed') toastr.error('排序保存失败，弹窗保留，可重试');
+                else if (outcome.status === 'unconfirmed') toastr.warning('排序结果未确认，请刷新核对后再试');
                 else toastr.warning('这本世界书已经切换或更新，排序未保存');
                 return;
             }
@@ -2586,6 +2589,8 @@ export const UI = {
         // 弹窗开着的时候可能已经在加载别的书：提交时凭这份凭据复核
         const writeToken = EntryWrites.capture();
         if (!writeToken) return toastr.warning('世界书正在加载，完成后再批量修改');
+        // 打开时冻结目标身份与完整快照：保存时只认这份基准
+        const frozenTargets = Actions.captureStructureEvidence(badEntries.map(e => e.uid), writeToken);
 
         const escapeHtml = (str) => (str || '').replace(/[&<>"']/g, m => ({
             '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
@@ -2646,10 +2651,10 @@ export const UI = {
         fixAllBtn.onclick = async () => {
             if (!confirm(`确定要将 ${badEntries.length} 个条目的「不可递归」设为 True 吗？`)) return;
             try {
-                const outcome = await Actions.batchSetExcludeRecursion(badEntries.map(e => e.uid), true, writeToken);
+                const outcome = await Actions.batchSetExcludeRecursion(badEntries.map(e => e.uid), true, writeToken, frozenTargets);
                 // 全部/部分/冲突/没有变化都由 Actions 按真实落盘结果提示并重载，
-                // 这里只负责收尾界面；失败时保留弹窗让用户重试
-                if (outcome?.status === 'failed') return;
+                // 这里只负责收尾界面；失败/未确认时保留弹窗让用户重试
+                if (outcome?.status === 'failed' || outcome?.status === 'rejected' || outcome?.status === 'unconfirmed' || outcome?.status === 'cancelled') return;
                 overlay.remove();
                 this.renderGlobalStats();
                 badEntries.forEach(e => this.updateCardStatus(e.uid));
@@ -2995,8 +3000,10 @@ export const UI = {
         document.body.appendChild(overlay);
         this.setupModalPositioning(overlay.querySelector('.wb-sort-modal'), overlay);
         overlay.querySelector('.btn-cancel').onclick = () => overlay.remove();
-        overlay.querySelector('.btn-confirm').onclick = () => {
-            onConfirm();
+        overlay.querySelector('.btn-confirm').onclick = async () => {
+            const result = await onConfirm();
+            if (result === false) return;
+            if (result && typeof result === 'object' && result.ok === false) return;
             toastr.success(`已删除世界书：${bookName}`);
             overlay.remove();
         };
