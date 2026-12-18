@@ -1331,8 +1331,9 @@ export const Actions = {
                     rawData = read.data;
                     // 外部同名整体替换：旧书有非空标记集合而新书无任何旧标记、身份结构明显换了。
                     // 只换代一次，新实例重读一次再观测；单条变化/丢标/普通重载不走这里。
-                    if (!replacedOnce && session.identityIndex
-                        && isSuspectedReplacement(session.identityIndex, indexBook(rawData), { allowEmptyPrevious: true })) {
+                    // 旧书为空时不触发：没有旧身份集合可对照，不算「旧非空身份集合无连续证据」
+                    if (!replacedOnce && session.identityIndex && session.identityIndex.entries.size > 0
+                        && isSuspectedReplacement(session.identityIndex, indexBook(rawData))) {
                         replacedOnce = true;
                         session.invalidate('replaced', { draftReason: 'book-replaced' });
                         sessions.drop(name, { draftReason: 'book-replaced' });
@@ -2638,6 +2639,26 @@ export const Actions = {
             }
             // 进入的条目逐一换全新唯一标记，不信导入旧标；旧顶层表只透传
             const entries = rekeyEntries(content.entries);
+            // 同书上一次操作结果未知：先只读核对，绝不重放。已生效结清一次，明确未生效允许重新发起。
+            if (unconfirmedStructure.has(name)) {
+                const check = await readBookFromDiskResult(name, { syncCache: false });
+                if (check.status === 'ok') {
+                    const verdict = checkStructurePostcondition(unconfirmedStructure.get(name).pending, check.data);
+                    if (verdict === 'applied' || verdict === 'not-applied') {
+                        unconfirmedStructure.delete(name);
+                        EntryWrites.releaseBook(name);
+                    } else {
+                        toastr.warning('上一次操作结果仍未确认，请刷新核对后再继续');
+                        return;
+                    }
+                } else if (check.status === 'error') {
+                    toastr.warning('上一次操作结果仍未确认，请刷新核对后再继续');
+                    return;
+                } else {
+                    unconfirmedStructure.delete(name);
+                    EntryWrites.releaseBook(name);
+                }
+            }
             // 预留这本书：等待与导入期间挡住这本书的新写入与旧凭据，别的书不受影响
             if (EntryWrites.isReserved(name)) {
                 toastr.warning('这本书正在删除或等待核对，请稍后再试');
@@ -2656,23 +2677,6 @@ export const Actions = {
             };
             let result = { ok: false, stage: 'aborted' };
             try {
-                // 同书上一次结构/书级操作结果未知：先只读核对，绝不重放
-                if (unconfirmedStructure.has(name)) {
-                    const check = await readBookFromDiskResult(name, { syncCache: false });
-                    if (check.status === 'ok') {
-                        const verdict = checkStructurePostcondition(unconfirmedStructure.get(name).pending, check.data);
-                        if (verdict === 'applied' || verdict === 'not-applied') unconfirmedStructure.delete(name);
-                        else {
-                            toastr.warning('上一次操作结果仍未确认，请刷新核对后再继续');
-                            return;
-                        }
-                    } else if (check.status === 'error') {
-                        toastr.warning('上一次操作结果仍未确认，请刷新核对后再继续');
-                        return;
-                    } else {
-                        unconfirmedStructure.delete(name);
-                    }
-                }
                 // 锁外：只等这本书自己已经在途的写入结束。未发出的旧草稿不 flush——
                 // 覆盖导入是同一名字的新实例，旧草稿要原样进冲突箱（orphan），不能写进新书。
                 try {
