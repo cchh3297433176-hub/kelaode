@@ -2638,22 +2638,69 @@ export const Actions = {
             }
             // 进入的条目逐一换全新唯一标记，不信导入旧标；旧顶层表只透传
             const entries = rekeyEntries(content.entries);
-            // 锁外：只等这本书自己已经在途的写入结束。未发出的旧草稿不 flush——
-            // 覆盖导入是同一名字的新实例，旧草稿要原样进冲突箱（orphan），不能写进新书。
-            try {
-                if (useSessions) {
-                    const session = sessions.get(name);
-                    const flight = session ? flightFor(session) : null;
-                    if (flight) await flight.promise;
-                } else {
-                    await this.flushPendingSave({ waitForInflight: true });
-                }
-            } catch {
-                // 在途那笔已按原书结算；结果未知留给旧会话的核对，不挡新实例
+            // 预留这本书：等待与导入期间挡住这本书的新写入与旧凭据，别的书不受影响
+            if (EntryWrites.isReserved(name)) {
+                toastr.warning('这本书正在删除或等待核对，请稍后再试');
+                return;
             }
-            const result = await withWorldbookWriteLock(async () => {
-                const read = await readBookFromDiskResult(name, { syncCache: false });
-                if (read.status === 'error') return { ok: false, stage: 'read', error: read.error };
+            EntryWrites.reserveBook(name);
+            const ticket = {
+                opId: ++structureOpSeq,
+                kind: isOverwrite ? 'import-overwrite' : 'import-new',
+                book: name,
+                epoch: contextEpoch,
+                intentId: STATE.loadIntentId,
+                charId: getContext()?.characterId ?? null,
+                groupId: getContext()?.groupId ?? null,
+                chatId: getContext()?.chatId ?? null,
+            };
+            let result = { ok: false, stage: 'aborted' };
+            try {
+                // 同书上一次结构/书级操作结果未知：先只读核对，绝不重放
+                if (unconfirmedStructure.has(name)) {
+                    const check = await readBookFromDiskResult(name, { syncCache: false });
+                    if (check.status === 'ok') {
+                        const verdict = checkStructurePostcondition(unconfirmedStructure.get(name).pending, check.data);
+                        if (verdict === 'applied' || verdict === 'not-applied') unconfirmedStructure.delete(name);
+                        else {
+                            toastr.warning('上一次操作结果仍未确认，请刷新核对后再继续');
+                            return;
+                        }
+                    } else if (check.status === 'error') {
+                        toastr.warning('上一次操作结果仍未确认，请刷新核对后再继续');
+                        return;
+                    } else {
+                        unconfirmedStructure.delete(name);
+                    }
+                }
+                // 锁外：只等这本书自己已经在途的写入结束。未发出的旧草稿不 flush——
+                // 覆盖导入是同一名字的新实例，旧草稿要原样进冲突箱（orphan），不能写进新书。
+                try {
+                    if (useSessions) {
+                        const session = sessions.get(name);
+                        const flight = session ? flightFor(session) : null;
+                        if (flight) await flight.promise;
+                    } else {
+                        await this.flushPendingSave({ waitForInflight: true });
+                    }
+                } catch {
+                    // 在途那笔已按原书结算；结果未知留给旧会话的核对，不挡新实例
+                }
+                result = await withWorldbookWriteLock(async () => {
+                    if (!EntryWrites.isReserved(name)) return { ok: false, stage: 'aborted' };
+                    if (contextEpoch !== ticket.epoch || STATE.loadIntentId !== ticket.intentId
+                        || (getContext()?.chatId ?? null) !== ticket.chatId
+                        || (getContext()?.characterId ?? null) !== ticket.charId) {
+                        return { ok: false, stage: 'context-changed' };
+                    }
+                    if (useSessions) {
+                        const current = sessions.get(name);
+                        if (current && (current.state === 'unverified' || current.state === 'orphan')) {
+                            return { ok: false, stage: 'dirty' };
+                        }
+                    }
+                    const read = await readBookFromDiskResult(name, { syncCache: false });
+                    if (read.status === 'error') return { ok: false, stage: 'read', error: read.error };
                 if (read.status === 'ok') {
                     const existing = read.data;
                     const updated = { ...existing, entries };
@@ -2708,27 +2755,31 @@ export const Actions = {
                 unconfirmedStructure.set(name, { opId: ++structureOpSeq, kind: 'import-new', pending });
                 return { ok: false, stage: 'unconfirmed' };
             });
-            if (!result.ok) {
-                if (result.stage === 'unconfirmed') toastr.warning('导入结果未确认，已保留核对信息；请刷新核对后再继续');
-                else toastr.error(`${target ? '更新' : '导入'}失败: ${result.error || '写入未确认'}`);
-                return;
+                if (!result.ok) {
+                    if (result.stage === 'unconfirmed') toastr.warning('导入结果未确认，已保留核对信息；请刷新核对后再继续');
+                    else if (result.stage === 'context-changed') toastr.warning('上下文已切换，导入取消');
+                    else if (result.stage !== 'aborted') toastr.error(`${target ? '更新' : '导入'}失败: ${result.error || '写入未确认'}`);
+                    return;
+                }
+                // 确认成功后才换代：一次 revive，旧会话进冲突箱，新实例从 1 开始
+                this.reviveBook(name);
+                acceptBookSnapshot(name, result.data);
+                notifyBookUpdated(name, result.data, {
+                    incarnation: incarnationOf(name),
+                    instanceId: sessions.get(name)?.instanceId ?? 0,
+                    batchId: 'import-' + ticket.opId,
+                }).catch(() => {});
+                if (result.isNew) {
+                    try { await getContext().updateWorldInfoList(); } catch {}
+                    requestRegexSync();
+                }
+                toastr.success(`${target ? '更新' : '导入'}成功: ${name}`);
+                STATE.isManageDirty = true;
+                await this.refreshAllContext();
+                await this.loadBook(name);
+            } finally {
+                if (result.stage !== 'unconfirmed') EntryWrites.releaseBook(name);
             }
-            // 确认成功后才换代：一次 revive，旧会话进冲突箱，新实例从 1 开始
-            this.reviveBook(name);
-            acceptBookSnapshot(name, result.data);
-            notifyBookUpdated(name, result.data, {
-                incarnation: incarnationOf(name),
-                instanceId: sessions.get(name)?.instanceId ?? 0,
-                batchId: 'import-' + structureOpSeq,
-            }).catch(() => {});
-            if (result.isNew) {
-                try { await getContext().updateWorldInfoList(); } catch {}
-                requestRegexSync();
-            }
-            toastr.success(`${target ? '更新' : '导入'}成功: ${name}`);
-            STATE.isManageDirty = true;
-            await this.refreshAllContext();
-            await this.loadBook(name);
         } catch (error) { toastr.error(`${target ? '更新' : '导入'}失败: ${error.message}`); }
     },
 
@@ -2867,6 +2918,7 @@ export const Actions = {
         if (STATE.allBookNames.includes(newName)) return toastr.warning("目标名称已存在");
 
         bookOperation = 'rename';
+        let reserved = false;
         try {
             // 确认时的目标版本：等待期间外部改动需重新确认
             let confirmBaseline = null;
@@ -2876,6 +2928,13 @@ export const Actions = {
                 if (beforeRead.status === 'ok') confirmBaseline = beforeRead.data;
                 ownChanges = this.collectOwnPendingChanges(book);
             }
+            // 预留这本书：等待与改名期间挡住这本书的新写入与旧凭据
+            if (EntryWrites.isReserved(book)) {
+                toastr.warning('这本书正在删除或等待核对，请稍后再试');
+                return;
+            }
+            EntryWrites.reserveBook(book);
+            reserved = true;
             // 锁外：只等这本书自己的待写
             try {
                 if (useSessions) await this.flushBookSession(book, { waitForInflight: true });
@@ -2884,12 +2943,14 @@ export const Actions = {
                 toastr.error('条目尚未保存，重命名已取消');
                 return;
             }
-            if (!EntryWrites.stillOwned(target) || STATE.currentBookName !== book) {
+            // 预留期间 stillOwned 会把预留算作不可用，这里只核凭据本身没被换掉
+            if (!EntryWrites.stillOwned(target, { ignoreReservation: true }) || STATE.currentBookName !== book) {
                 toastr.warning('世界书已切换，重命名取消');
                 return;
             }
             // 锁内：目标名权威查重 → 确认时的旧书版本对照 → 改名的读写删一体结果
             const result = await withWorldbookWriteLock(async () => {
+                if (!EntryWrites.isReserved(book)) return { ok: false, stage: 'reserved' };
                 const check = await readBookFromDiskResult(newName, { syncCache: false });
                 if (check.status === 'ok') return { ok: false, stage: 'target-exists' };
                 if (check.status === 'error') return { ok: false, stage: 'target-check', error: check.error };
@@ -2912,6 +2973,7 @@ export const Actions = {
                 if (result?.stage === 'target-exists') toastr.warning('目标名称已存在');
                 else if (result?.stage === 'changed') toastr.warning('世界书在等待期间被改动，重命名取消，请重新确认');
                 else if (result?.stage === 'target-check') toastr.error('无法确认目标名称是否可用，重命名取消');
+                else if (result?.stage === 'reserved') toastr.warning('这本书正在删除或等待核对，请稍后再试');
                 else toastr.error('重命名失败: ' + (result?.error || '未知错误')
                     + (result?.oldExists || result?.newExists
                         ? `（旧名${result.oldExists ? '仍在' : '已不存在'}，新名${result.newExists ? '已生成' : '未生成'}）` : ''));
@@ -2920,10 +2982,12 @@ export const Actions = {
             // 成功：新名是独立实例；旧名失效并作废
             this.reviveBook(newName);
             this.markBookDeleted(book);
+            EntryWrites.releaseBook(book);
+            reserved = false;
             await this.refreshAllContext();
             await this.loadBook(newName);
         } catch (e) { toastr.error("重命名失败: " + e.message); }
-        finally { bookOperation = null; }
+        finally { if (reserved) EntryWrites.releaseBook(book); bookOperation = null; }
     },
 
     getGlobalConfig() {

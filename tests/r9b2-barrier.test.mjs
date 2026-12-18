@@ -301,3 +301,33 @@ test('B2 门槛：结构操作在途时继续输入，旧计划取消，新输�
     assert.equal(h.byUid('A', 1).content, 'typed-meanwhile', '新输入由正常 flush 落盘');
     assert.equal(h.diskEntries('A').length, 1, '没有多出条目');
 });
+
+test('B2 门槛：导入覆盖等待期间切书/换聊天 → 取消且不换代；书级预留挡住同书结构操作', async () => {
+    const h = createSessionHarness();
+    h.seed('A', [tagged(1, 'old', 'TOLD')]);
+    await h.loadNow('A');
+    const gate = h.deferred();
+    let held = false;
+    h.beforePost = async (name, data, index) => {
+        if (!held && name === 'A' && index === 1) { held = true; await gate.promise; }
+    };
+    h.Actions.updateEntry(1, e => { e.content = 'a-edited'; });
+    const flushing = h.Actions.flushPendingSave({ waitForInflight: true });
+    await tick(20);
+    assert.equal(held, true);
+    const file = { name: 'a.json', async text() { return JSON.stringify({ entries: { 1: { uid: 1, content: 'imported', kelaodeEntryId: 'TOLD' } } }); } };
+    h.Actions.confirmBookUpdate = async () => ({ confirmed: true, updateRegex: false });
+    const importing = h.Actions.actionHandleImport(file, 'A');
+    await tick(20);
+    // 导入已预留 A：同书结构操作被挡（stillOwned 不看预留，但 runStructureOperation 的 flush 后仍拿不到写权）
+    const blocked = await h.Actions.addNewEntry();
+    assert.equal(blocked, false, '导入预留期间结构操作被挡');
+    h.context.chatId = 'chat-2';
+    gate.resolve();
+    await flushing;
+    await importing;
+    assert.equal(h.byUid('A', 1).content, 'a-edited', '在途那笔按原书结算，旧草稿没有写进新书');
+    assert.equal(h.diskEntries('A').length, 1, '导入被取消，未写入新内容');
+    assert.equal(h.Actions.sessionFor('A').incarnation, 0, '取消不换代');
+    assert.equal(h.EntryWrites.isReserved('A'), false, '预留已解除');
+});
