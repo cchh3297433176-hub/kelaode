@@ -655,7 +655,7 @@ export const API = {
      * 不吞错：返回 { ok:true } 或 { ok:false, stage, error, oldExists, newExists }。
      * 写新失败不删旧；删旧失败保留副本并如实报告两名状态，不自动删副本或重跑。
      */
-    async renameWorldbook(oldName, newName) {
+    async renameWorldbook(oldName, newName, options = {}) {
         const report = (stage, error, oldExists, newExists) => ({
             ok: false, stage, error: String(error?.message || error), oldExists: !!oldExists, newExists: !!newExists,
         });
@@ -665,9 +665,22 @@ export const API = {
         const originalAvatar = originalContext.characters?.[originalContext.characterId]?.avatar;
         const originalChat = originalContext.chatId;
         const originalChatMetadata = originalContext.chatMetadata;
+        const opts = options && typeof options === 'object' ? options : {};
+        const hasConfirmed = Object.hasOwn(opts, 'baseline');
+        const valid = typeof opts.valid === 'function' ? opts.valid : null;
+        // 动态导入提前完成，避免写前最后一次复核与首次写入之间再插一段模块加载。
+        const { saveBookChecked } = await import('./worldbook-regex.js');
         let data;
         try {
-            data = await readBookFromDisk(oldName);
+            if (hasConfirmed) {
+                if (!opts.baseline || typeof opts.baseline !== 'object' || Array.isArray(opts.baseline)) {
+                    return report('read-old', '确认的旧书版本无效', true, false);
+                }
+                // 调用方确认过的版本是唯一基线；API 自己的读取只做复核，不能拿替换后的旧书当新基线。
+                data = opts.baseline;
+            } else {
+                data = await readBookFromDisk(oldName);
+            }
         } catch (error) {
             return report('read-old', error, true, false);
         }
@@ -684,7 +697,25 @@ export const API = {
             </div>`;
         document.body.appendChild(loader);
         try {
-            const { saveBookChecked } = await import('./worldbook-regex.js');
+            // 紧贴写新前复核：旧书仍是已确认版本、目标名仍明确缺失、发起页仍有效；任一失败都不写不删。
+            let oldBeforeWrite = null;
+            try {
+                oldBeforeWrite = await readBookFromDisk(oldName);
+            } catch (error) {
+                return report('read-old', '写前复核旧书失败：' + String(error?.message || error), true, false);
+            }
+            if (!oldBeforeWrite) return report('read-old', '旧世界书不存在', false, false);
+            if (stableStringify(oldBeforeWrite) !== stableStringify(data)) {
+                return report('old-changed', '旧世界书在写入前被修改或替换，未写入新书', true, false);
+            }
+            let targetBeforeWrite = null;
+            try {
+                targetBeforeWrite = await readBookFromDisk(newName);
+            } catch (error) {
+                return report('target-check', '写前复核目标名称失败：' + String(error?.message || error), true, false);
+            }
+            if (targetBeforeWrite) return report('target-exists', '目标名称已存在', true, true);
+            if (valid && !valid()) return report('changed', '页面或上下文已切换，重命名取消', true, false);
             try {
                 await saveBookChecked(newName, data);
             } catch (error) {
@@ -701,7 +732,10 @@ export const API = {
             } catch (error) {
                 return report('verify-new', error, true, true);
             }
-            if (!verification || stableStringify(verification) !== stableStringify(data)) {
+            if (!verification) {
+                return report('verify-new', '新书写入后读取不到，已保留原书', true, false);
+            }
+            if (stableStringify(verification) !== stableStringify(data)) {
                 return report('verify-new', '新书未通过读回核对，已保留原书', true, true);
             }
             // 删旧前复核旧书：旧书已被外部改过或不存在就不删，保留两份并报告
@@ -714,6 +748,16 @@ export const API = {
             if (!oldCheck) return report('delete-old', '旧书已不存在，未删除', false, true);
             if (stableStringify(oldCheck) !== stableStringify(data)) {
                 return report('delete-old', '旧书在重命名期间被修改，未删除', true, true);
+            }
+            // 旧书复核之后、真正删旧之前再确认新副本仍在且仍是写入的那份，失败保留旧书与副本。
+            let newBeforeDelete = null;
+            try {
+                newBeforeDelete = await readBookFromDisk(newName);
+            } catch (error) {
+                return report('delete-old', '删旧前复核新书失败：' + String(error?.message || error), true, true);
+            }
+            if (!newBeforeDelete || stableStringify(newBeforeDelete) !== stableStringify(data)) {
+                return report('delete-old', '新书在删旧前被修改或删除，未删除旧书', true, !!newBeforeDelete);
             }
             try {
                 await this.deleteWorldbook(oldName);
