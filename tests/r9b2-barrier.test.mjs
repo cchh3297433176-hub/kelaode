@@ -144,9 +144,9 @@ test('B2 门槛：删除明确失败解除预留并保书；未知且核对不�
     assert.equal(first.ok, false);
     assert.equal(h.EntryWrites.isReserved('A'), false, '明确失败解除预留');
     assert.equal(h.disk.has('A'), true, '书还在');
-    // 未知且核对不到（读取失败）：保留预留
+    // 未知且核对不到（读取失败）：保留预留。load(1)、删除失败两读(2,3)、基线(4)、版本复核(5) 成功，删除后的核对读(6)起失败
     mode = 'unknown';
-    h.failGet = (name, index) => index >= 1;
+    h.failGet = (name, index) => index >= 6;
     const second = await h.Actions.deleteBookWithBarrier('A');
     assert.equal(second.ok, false);
     assert.equal(second.stage, 'unknown');

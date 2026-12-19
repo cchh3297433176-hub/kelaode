@@ -96,6 +96,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
 
     const h = {
         autoLoad: true,
+        allowPostCreate: false, // 默认保持旧语义；新建导入测试可打开，模拟宿主 edit 自动建文件
         disk,
         cache,
         gets,
@@ -186,7 +187,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
                 ? { status: 'not-sent', error: 'invalid-payload' }
                 : { status: 'failed', httpStatus: 500 };
         }
-        if (!disk.has(name)) return { status: 'failed', httpStatus: 404 };
+        if (!disk.has(name) && !h.allowPostCreate) return { status: 'failed', httpStatus: 404 };
         if (decision === 'unknown-applied') {
             disk.set(name, clone(data));
             if (h.afterPost) await h.afterPost(name, record.data, posts.length);

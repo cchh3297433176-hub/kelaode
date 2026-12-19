@@ -1,7 +1,7 @@
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { EntryWrites } from '../worldbook-write-guard.js';
-import { SessionStore } from '../worldbook-session.js';
+import { SessionStore, normField } from '../worldbook-session.js';
 import {
     ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, entryIdentity, entrySnapshot, freshTag, indexBook, isSuspectedReplacement,
     judgeTarget, parseUid, planEntryDiff, readEntryTags, sameFieldValue, useTags, captureEntry, captureTarget,
@@ -74,6 +74,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
         // 这些用例覆盖的是旧路径：开关固定成 legacy，不注册第二套写入链
         localStorage: { getItem: () => 'legacy', setItem() {}, removeItem() {} },
         SessionStore,
+        normField,
         buildSessionPatch: () => ({ writes: new Map(), receipts: [] }),
         applySessionWrites: (data, writes, keys) => {
             if (!writes || !writes.size) return data;

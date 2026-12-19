@@ -41,6 +41,16 @@ function bumpIncarnation(book) {
 
 // 未确认的结构/书级操作：同一本书只留一条，后续操作先只读核对，不自动重放。
 const unconfirmedStructure = new Map();
+// 导入结果未知时保留的预留：只由导入自己的核对/结清路径释放，不误放别的书级操作持有的预留
+const importReservations = new Set();
+function releaseImportReservation(book) {
+    if (importReservations.delete(book)) EntryWrites.releaseBook(book);
+}
+// 未确认结构操作已由权威读结清：连同导入自己持有的预留一起释放。
+function settleUnconfirmedStructure(book) {
+    unconfirmedStructure.delete(book);
+    releaseImportReservation(book);
+}
 // 删除结果未知的书：保留预留，直到一次权威读确认它还在或已经不在。
 const pendingDeletes = new Map();
 let structureOpSeq = 0;
@@ -90,24 +100,47 @@ function panelIndex() {
 
 /**
  * 确认时的版本对照：只把「不是本页自己提交的」差异算作外部改动。
- * ownChanges: uid -> Set(field)。字段相等按 normField/sameFieldValue 口径。
+ * own.writes: uid -> Map(field -> 本页已提交的值)；own.displayed: 行证据；
+ * own.legacyTagFill: 旧引擎没有行证据时，只对本页确实写过该条目的补标放行。
+ * 字段相等按 normField/sameFieldValue 口径；顶层非条目字段属于整书，任何差异都算外部改动。
  */
-function externalChangeBetween(baseline, current, ownChanges = new Map()) {
+function externalChangeBetween(baseline, current, own = null) {
+    const topOf = data => {
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
+        const { entries: _entries, ...rest } = data;
+        return rest;
+    };
+    const beforeTop = topOf(baseline);
+    const afterTop = topOf(current);
+    if (stableStringify(beforeTop) !== stableStringify(afterTop)) return true;
     const before = indexBook(baseline || {});
     const after = indexBook(current || {});
+    // own.writes: uid -> Map(field -> 本页已提交的值)；只有「磁盘上现在就是本页提交的那个值」才算自己的改动。
+    // own.displayed: 本页确认补标后的展示标记（行证据），用于识别自己首笔写入补上的新标。
+    const ownWrites = own?.writes instanceof Map ? own.writes : new Map();
+    const displayed = own?.displayed instanceof Map ? own.displayed : null;
+    const legacyTagFill = own?.legacyTagFill === true;
     const uids = new Set([...before.entries.keys(), ...after.entries.keys()]);
     for (const uid of uids) {
         const old = before.entries.get(uid);
         const now = after.entries.get(uid);
         if (!old || !now) return true;
-        if (old.tag !== now.tag) return true;
-        const own = ownChanges.get(uid) || new Set();
+        const mine = ownWrites.get(uid) || null;
+        if (old.tag !== now.tag) {
+            // 只有旧条目无标、本页确实提交过该 uid 的字段、且新标就是本页确认的展示标，才算自己补的标
+            const ownTag = !!mine && old.tag === ''
+                && ((!!displayed && displayed.get(uid)?.tag === now.tag)
+                    || (legacyTagFill && now.tag !== ''));
+            if (!ownTag) return true;
+        }
         const fields = new Set([...Object.keys(old.raw), ...Object.keys(now.raw)]);
         fields.delete('uid');
         fields.delete(ENTRY_TAG);
         for (const field of fields) {
-            if (own.has(field)) continue;
-            if (!sameFieldValue(field, old.raw[field], now.raw[field])) return true;
+            if (sameFieldValue(field, old.raw[field], now.raw[field])) continue;
+            // 字段不同：只有本页提交过这个字段且磁盘值仍等于本页提交值，才是自己的改动
+            if (mine && mine.has(field) && sameFieldValue(field, mine.get(field), now.raw[field])) continue;
+            return true;
         }
     }
     return false;
@@ -1059,6 +1092,8 @@ export const Actions = {
         deletedBooks.add(book);
         unconfirmedStructure.delete(book);
         pendingDeletes.delete(book);
+        importReservations.delete(book);
+        EntryWrites.releaseBook(book);
         // 这本书挂起的加载意图立即失效：迟到的读回不能再授权写权，别的书不受影响
         if (STATE.loadIntent?.book === book) {
             loadIntentSeq += 1;
@@ -1088,6 +1123,8 @@ export const Actions = {
         EntryWrites.invalidateBook(book);
         unconfirmedStructure.delete(book);
         pendingDeletes.delete(book);
+        importReservations.delete(book);
+        EntryWrites.releaseBook(book);
     },
 
     isBookAlive(book) {
@@ -1313,6 +1350,11 @@ export const Actions = {
                         read = { status: 'error', data: null, error: String(error?.message || error) };
                     }
                     if (read.status === 'missing') {
+                        // 这次加载已经被更新的加载/切书取代：迟到的 404 不能作废新实例
+                        if (!this.intentIsCurrent(intent)) {
+                            this.dropLoadIntent(intent);
+                            return;
+                        }
                         // 有效权威读明确缺书：作废旧实例，不能当普通读取失败继续编辑
                         this.markBookDeleted(name);
                         toastr.error(`无法加载世界书 "${name}"：这本书已不存在`);
@@ -1359,7 +1401,7 @@ export const Actions = {
                     const pendingOp = unconfirmedStructure.get(name);
                     if (pendingOp && rawData) {
                         const verdict = checkStructurePostcondition(pendingOp.pending, rawData);
-                        if (verdict === 'applied' || verdict === 'not-applied') unconfirmedStructure.delete(name);
+                        if (verdict === 'applied' || verdict === 'not-applied') settleUnconfirmedStructure(name);
                     }
                     // 上次保存结果未知的话，这份权威读正好用来核对：发送值/原值/第三方值分别结算。
                     // 复用同一次读取，不再另发核对请求。
@@ -1628,28 +1670,52 @@ export const Actions = {
      * 会话里 observed 已是确认后磁盘，confirmed 里还留着确认值，意图里是未发草稿。
      */
     collectOwnPendingChanges(book) {
-        const own = new Map();
-        const add = (uid, field) => {
-            const key = Number(uid);
-            if (!Number.isFinite(key)) return;
-            if (!own.has(key)) own.set(key, new Set());
-            own.get(key).add(field);
-        };
+        // 确认时刻（flush 之前）拍下本页尚未落盘的意图值：flush 之后只有磁盘等于这些值的字段才算自己的改动。
+        // 冲突/被拒的意图不会让磁盘等于本页值，自然不会被排除。
+        if (!useSessions) {
+            const writes = new Map();
+            const record = pendingWrites.get(book);
+            if (record) {
+                const beforeByUid = new Map();
+                for (const item of record.before || []) {
+                    const key = Number(item?.uid);
+                    if (Number.isFinite(key)) beforeByUid.set(key, item);
+                }
+                for (const item of record.entries || []) {
+                    const key = Number(item?.uid);
+                    const before = beforeByUid.get(key);
+                    if (!Number.isFinite(key) || !before) continue;
+                    const box = new Map();
+                    for (const field of Object.keys(item)) {
+                        if (field === 'uid' || field === ENTRY_TAG) continue;
+                        if (!sameFieldValue(field, before[field], item[field])) box.set(field, structuredClone(item[field]));
+                    }
+                    if (box.size) writes.set(key, box);
+                }
+            }
+            return { writes, displayed: null, legacyTagFill: true };
+        }
+        const writes = new Map();
         const session = sessions.get(book);
-        if (!session) return own;
-        for (const [uid, fields] of session.intents || []) {
-            for (const field of fields.keys()) add(uid, field);
+        if (session) {
+            for (const [uid, fields] of session.intents || []) {
+                const key = Number(uid);
+                if (!Number.isFinite(key)) continue;
+                const box = writes.get(key) || new Map();
+                for (const [field, record] of fields) box.set(field, structuredClone(record.value));
+                writes.set(key, box);
+            }
+            if (session.batch) {
+                for (const intent of session.batch.intents || []) {
+                    const key = Number(intent.uid);
+                    if (!Number.isFinite(key)) continue;
+                    const box = writes.get(key) || new Map();
+                    box.set(intent.field, structuredClone(intent.value));
+                    writes.set(key, box);
+                }
+            }
         }
-        for (const [uid, fields] of session.confirmed || []) {
-            for (const field of fields.keys()) add(uid, field);
-        }
-        if (session.batch) {
-            for (const intent of session.batch.intents || []) add(intent.uid, intent.field);
-        }
-        if (session.unverifiedBatch) {
-            for (const intent of session.unverifiedBatch.batch?.intents || []) add(intent.uid, intent.field);
-        }
-        return own;
+        return { writes, displayed: session?.displayedEvidence || null };
     },
 
     structureTicket(kind, token, extra = {}) {
@@ -1789,7 +1855,7 @@ export const Actions = {
             if (check.status === 'ok') {
                 const verdict = checkStructurePostcondition(pending.pending, check.data);
                 if (verdict === 'applied' || verdict === 'not-applied') {
-                    unconfirmedStructure.delete(book);
+                    settleUnconfirmedStructure(book);
                 } else {
                     toastr.warning('上一次结构操作结果仍未确认，请刷新核对后再继续');
                     return { ...empty, status: 'unconfirmed', book };
@@ -2441,6 +2507,29 @@ export const Actions = {
      * 预留只挡这一本的新写入 → 锁外等本书待写 → 锁内复核 → 删除 → 确认后才作废旧实例。
      * 明确失败解除预留并保稿；结果未知先只读核对，核对不了保留预留等下次核对。
      */
+    /**
+     * 书级操作锁内复查：同书有未确认的结构操作时先只读核对，已生效/明确未生效结清，证据不足拒绝。
+     * 只在锁内调用；不释放预留（预留由各操作自己持有）。
+     */
+    async checkPendingStructureLocked(book) {
+        const pending = unconfirmedStructure.get(book);
+        if (!pending) return { ok: true };
+        const check = await readBookFromDiskResult(book, { syncCache: false });
+        if (check.status === 'ok') {
+            const verdict = checkStructurePostcondition(pending.pending, check.data);
+            if (verdict === 'applied' || verdict === 'not-applied') {
+                settleUnconfirmedStructure(book);
+                return { ok: true, verdict, data: check.data };
+            }
+            return { ok: false, stage: 'unconfirmed' };
+        }
+        if (check.status === 'missing') {
+            settleUnconfirmedStructure(book);
+            return { ok: true, verdict: 'missing' };
+        }
+        return { ok: false, stage: 'unconfirmed' };
+    },
+
     async deleteBookWithBarrier(book) {
         if (!book) return { ok: false, stage: 'input', error: '没有指定世界书' };
         // 上次删除结果未知：先只读核对，不重放删除。已生效结清一次，明确未生效允许重新发起。
@@ -2467,13 +2556,20 @@ export const Actions = {
         EntryWrites.reserveBook(book);
         try {
             // 确认时的目标版本：等待期间外部改动需重新确认（自己的待写字段不算外部改动）
-            let confirmBaseline = null;
-            let ownChanges = new Map();
-            if (useSessions) {
-                const beforeRead = await readBookFromDiskResult(book, { syncCache: false });
-                if (beforeRead.status === 'ok') confirmBaseline = beforeRead.data;
-                ownChanges = this.collectOwnPendingChanges(book);
+            const beforeRead = await readBookFromDiskResult(book, { syncCache: false });
+            if (beforeRead.status === 'error') {
+                EntryWrites.releaseBook(book);
+                toastr.error('无法确认世界书状态，删除已取消');
+                return { ok: false, stage: 'read', error: beforeRead.error };
             }
+            if (beforeRead.status === 'missing') {
+                this.markBookDeleted(book);
+                return { ok: true, confirmedMissing: true };
+            }
+            // 基线读失败时不能拿「没有基线」当「没有变化」：只有读到 ok 才继续。
+            // 两种引擎都必须先冻结确认时的版本，旧路径也不能跳过最终复核。
+            const confirmBaseline = beforeRead.data;
+            const ownChanges = this.collectOwnPendingChanges(book);
             // 锁外：只等这本书自己的待写
             try {
                 if (useSessions) await this.flushBookSession(book, { waitForInflight: true });
@@ -2506,11 +2602,14 @@ export const Actions = {
                         return { ok: false, stage: 'dirty' };
                     }
                 }
-                if (confirmBaseline) {
-                    const nowRead = await readBookFromDiskResult(book, { syncCache: false });
-                    if (nowRead.status === 'ok' && externalChangeBetween(confirmBaseline, nowRead.data, ownChanges)) {
-                        return { ok: false, stage: 'changed' };
-                    }
+                // 同书未确认的结构操作：锁内只读核对，证据不足不删书
+                const pendingCheck = await this.checkPendingStructureLocked(book);
+                if (!pendingCheck.ok) return { ok: false, stage: 'unconfirmed' };
+                const nowRead = await readBookFromDiskResult(book, { syncCache: false });
+                if (nowRead.status === 'error') return { ok: false, stage: 'read', error: nowRead.error };
+                if (nowRead.status === 'missing') return { ok: true, confirmedMissing: true };
+                if (externalChangeBetween(confirmBaseline, nowRead.data, ownChanges)) {
+                    return { ok: false, stage: 'changed' };
                 }
                 let removed;
                 try {
@@ -2542,6 +2641,8 @@ export const Actions = {
             if (result.stage !== 'unknown') {
                 EntryWrites.releaseBook(book);
                 if (result.stage === 'changed') toastr.warning('世界书在等待期间被改动，删除取消，请重新确认');
+                else if (result.stage === 'unconfirmed') toastr.warning('上一次操作结果仍未确认，请刷新核对后再试');
+                else if (result.stage === 'read') toastr.error('无法确认世界书状态，删除已取消' + (result.error ? '：' + result.error : ''));
                 else if (result.stage === 'delete' && result.error) toastr.error('删除失败: ' + result.error);
             } else {
                 // 结果未知：保留预留（挡这本书的新写入与旧凭据），直到权威读核对
@@ -2624,18 +2725,65 @@ export const Actions = {
 
     async actionHandleImport(file, target) {
         if (!file) return;
+        // 上下文与最初的导入意图在任何 await（读文件、确认弹窗、等待写入）之前冻结
+        const contextTicket = {
+            epoch: contextEpoch,
+            loadIntentId: STATE.loadIntentId,
+            currentBookName: STATE.currentBookName,
+            charId: getContext()?.characterId ?? null,
+            groupId: getContext()?.groupId ?? null,
+            chatId: getContext()?.chatId ?? null,
+        };
+        const contextCurrent = () => contextEpoch === contextTicket.epoch
+            && STATE.loadIntentId === contextTicket.loadIntentId
+            && STATE.currentBookName === contextTicket.currentBookName
+            && (getContext()?.characterId ?? null) === contextTicket.charId
+            && (getContext()?.groupId ?? null) === contextTicket.groupId
+            && (getContext()?.chatId ?? null) === contextTicket.chatId;
         try {
-            // 先校验文件和 UID，再冻结目标与 updateRegex 选择
+            // 先校验文件和 UID
             const content = importWorldbook(JSON.parse(await file.text()));
+            if (!contextCurrent()) {
+                toastr.warning('上下文已切换，导入取消');
+                return;
+            }
             const name = target ?? prompt('请输入导入后的世界书名称:', file.name.replace(/\.(json|wb)$/i, ''));
             if (!name) return;
-            const isOverwrite = !!target || (await API.getAllBookNames()).includes(name);
+            if (!contextCurrent()) {
+                toastr.warning('上下文已切换，导入取消');
+                return;
+            }
+            // 确认前先做一次权威读取：新建/覆盖意图和覆盖基线都在这里冻结，不看可能过期的书名缓存。
+            // 读取失败既不是「存在」也不是「不存在」，不能据此猜一个分支继续。
+            const preflight = await readBookFromDiskResult(name, { syncCache: false });
+            if (!contextCurrent()) {
+                toastr.warning('上下文已切换，导入取消');
+                return;
+            }
+            if (preflight.status === 'error') {
+                toastr.error('无法确认世界书是否存在，导入已取消：' + (preflight.error || '读取失败'));
+                return;
+            }
+            const existsInitially = preflight.status === 'ok';
+            if (target && !existsInitially) {
+                toastr.warning('要更新的世界书已不存在，导入取消；请重新选择');
+                return;
+            }
+            const mode = existsInitially ? 'overwrite' : 'new';
+            const confirmBaseline = existsInitially ? preflight.data : null;
+            let ownChanges = null;
             let updateRegex = false;
-            if (isOverwrite) {
+            if (mode === 'overwrite') {
+                // 覆盖确认前冻结目标版本与本页自己的待写值：等待期间自己的落盘不算外部改动
+                ownChanges = this.collectOwnPendingChanges(name);
                 const confirmFn = this.confirmBookUpdate ?? confirmBookUpdate;
                 const answer = await confirmFn(name, file.name, Object.hasOwn(content.extensions || {}, BUNDLE_KEY));
                 if (!answer?.confirmed) return;
                 updateRegex = !!answer.updateRegex;
+                if (!contextCurrent()) {
+                    toastr.warning('上下文已切换，导入取消');
+                    return;
+                }
             }
             // 进入的条目逐一换全新唯一标记，不信导入旧标；旧顶层表只透传
             const entries = rekeyEntries(content.entries);
@@ -2645,8 +2793,7 @@ export const Actions = {
                 if (check.status === 'ok') {
                     const verdict = checkStructurePostcondition(unconfirmedStructure.get(name).pending, check.data);
                     if (verdict === 'applied' || verdict === 'not-applied') {
-                        unconfirmedStructure.delete(name);
-                        EntryWrites.releaseBook(name);
+                        settleUnconfirmedStructure(name);
                     } else {
                         toastr.warning('上一次操作结果仍未确认，请刷新核对后再继续');
                         return;
@@ -2655,9 +2802,12 @@ export const Actions = {
                     toastr.warning('上一次操作结果仍未确认，请刷新核对后再继续');
                     return;
                 } else {
-                    unconfirmedStructure.delete(name);
-                    EntryWrites.releaseBook(name);
+                    settleUnconfirmedStructure(name);
                 }
+            }
+            if (!contextCurrent()) {
+                toastr.warning('上下文已切换，导入取消');
+                return;
             }
             // 预留这本书：等待与导入期间挡住这本书的新写入与旧凭据，别的书不受影响
             if (EntryWrites.isReserved(name)) {
@@ -2667,13 +2817,13 @@ export const Actions = {
             EntryWrites.reserveBook(name);
             const ticket = {
                 opId: ++structureOpSeq,
-                kind: isOverwrite ? 'import-overwrite' : 'import-new',
+                kind: mode === 'overwrite' ? 'import-overwrite' : 'import-new',
                 book: name,
-                epoch: contextEpoch,
-                intentId: STATE.loadIntentId,
-                charId: getContext()?.characterId ?? null,
-                groupId: getContext()?.groupId ?? null,
-                chatId: getContext()?.chatId ?? null,
+                epoch: contextTicket.epoch,
+                intentId: contextTicket.loadIntentId,
+                charId: contextTicket.charId,
+                groupId: contextTicket.groupId,
+                chatId: contextTicket.chatId,
             };
             let result = { ok: false, stage: 'aborted' };
             try {
@@ -2692,76 +2842,96 @@ export const Actions = {
                 }
                 result = await withWorldbookWriteLock(async () => {
                     if (!EntryWrites.isReserved(name)) return { ok: false, stage: 'aborted' };
-                    if (contextEpoch !== ticket.epoch || STATE.loadIntentId !== ticket.intentId
-                        || (getContext()?.chatId ?? null) !== ticket.chatId
-                        || (getContext()?.characterId ?? null) !== ticket.charId) {
-                        return { ok: false, stage: 'context-changed' };
-                    }
+                    if (!contextCurrent()) return { ok: false, stage: 'context-changed' };
                     if (useSessions) {
                         const current = sessions.get(name);
                         if (current && (current.state === 'unverified' || current.state === 'orphan')) {
                             return { ok: false, stage: 'dirty' };
                         }
                     }
+                    // 锁内复查：同书有未确认的结构操作且证据不足/仍有待处理 → 取消，不覆盖
+                    const pendingLocked = await this.checkPendingStructureLocked(name);
+                    if (!pendingLocked.ok) return { ok: false, stage: 'unconfirmed' };
                     const read = await readBookFromDiskResult(name, { syncCache: false });
                     if (read.status === 'error') return { ok: false, stage: 'read', error: read.error };
-                if (read.status === 'ok') {
-                    const existing = read.data;
-                    const updated = { ...existing, entries };
-                    const next = updateRegex ? writeBundle(updated, readBundle(content)) : updated;
-                    const pending = {
-                        kind: 'import-overwrite',
-                        expected: {
-                            entriesStable: stableStringify(next.entries),
-                            extensionsStable: stableStringify(next.extensions || {}),
-                        },
-                        baselineStable: stableStringify(existing),
-                    };
-                    const posted = await postBook(name, next);
-                    if (posted.status === 'sent') {
+                    if (mode === 'new') {
+                        // 最初按新建执行：等待期间同名书出现就取消，让用户重新发起并明确确认覆盖
+                        if (read.status === 'ok') {
+                            return { ok: false, stage: 'appeared', error: '同名世界书已出现，请重新发起导入并确认是否覆盖' };
+                        }
+                    } else {
+                        // 最初按覆盖执行：目标消失或不再是确认时那一份，都不能沿用旧确认，也不降级为新建
+                        if (read.status === 'missing') {
+                            return { ok: false, stage: 'missing', error: '要覆盖的世界书已不存在，请重新选择' };
+                        }
+                        if (externalChangeBetween(confirmBaseline, read.data, ownChanges)) {
+                            return { ok: false, stage: 'changed', error: '世界书在确认期间被修改或替换，请重新确认' };
+                        }
+                    }
+                    if (mode === 'overwrite') {
+                        const existing = read.data;
+                        const updated = { ...existing, entries };
+                        const next = updateRegex ? writeBundle(updated, readBundle(content)) : updated;
+                        const pending = {
+                            kind: 'import-overwrite',
+                            expected: {
+                                entriesStable: stableStringify(next.entries),
+                                extensionsStable: stableStringify(next.extensions || {}),
+                            },
+                            baselineStable: stableStringify(existing),
+                        };
+                        const posted = await postBook(name, next);
+                        if (posted.status === 'sent') {
+                            const back = await readBookFromDiskResult(name, { syncCache: false });
+                            if (back.status === 'ok' && stableStringify(back.data) === stableStringify(next)) {
+                                return { ok: true, data: back.data };
+                            }
+                            importReservations.add(name);
+                            unconfirmedStructure.set(name, { opId: ticket.opId, kind: 'import-overwrite', pending });
+                            return { ok: false, stage: 'unconfirmed' };
+                        }
+                        if (posted.status === 'failed') return { ok: false, stage: 'post', error: `HTTP ${posted.httpStatus}` };
+                        if (posted.status === 'not-sent') return { ok: false, stage: 'post', error: posted.error };
                         const back = await readBookFromDiskResult(name, { syncCache: false });
                         if (back.status === 'ok' && stableStringify(back.data) === stableStringify(next)) {
                             return { ok: true, data: back.data };
                         }
-                        unconfirmedStructure.set(name, { opId: ++structureOpSeq, kind: 'import-overwrite', pending });
+                        if (back.status === 'ok' && checkStructurePostcondition(pending, back.data) === 'not-applied') {
+                            return { ok: false, stage: 'post', error: '写入未生效' };
+                        }
+                        importReservations.add(name);
+                        unconfirmedStructure.set(name, { opId: ticket.opId, kind: 'import-overwrite', pending });
+                        return { ok: false, stage: 'unconfirmed' };
+                    }
+                    // 新书导入：写前不存在，按新建处理
+                    const pending = { kind: 'import-new', expected: { entriesStable: stableStringify(entries) } };
+                    const data = { ...content, entries };
+                    const posted = await postBook(name, data);
+                    if (posted.status === 'sent') {
+                        const back = await readBookFromDiskResult(name, { syncCache: false });
+                        if (back.status === 'ok' && stableStringify(back.data) === stableStringify(data)) {
+                            return { ok: true, data: back.data, isNew: true };
+                        }
+                        importReservations.add(name);
+                        unconfirmedStructure.set(name, { opId: ticket.opId, kind: 'import-new', pending });
                         return { ok: false, stage: 'unconfirmed' };
                     }
                     if (posted.status === 'failed') return { ok: false, stage: 'post', error: `HTTP ${posted.httpStatus}` };
                     if (posted.status === 'not-sent') return { ok: false, stage: 'post', error: posted.error };
                     const back = await readBookFromDiskResult(name, { syncCache: false });
-                    if (back.status === 'ok' && stableStringify(back.data) === stableStringify(next)) {
-                        return { ok: true, data: back.data };
-                    }
-                    if (back.status === 'ok' && checkStructurePostcondition(pending, back.data) === 'not-applied') {
-                        return { ok: false, stage: 'post', error: '写入未生效' };
-                    }
-                    unconfirmedStructure.set(name, { opId: ++structureOpSeq, kind: 'import-overwrite', pending });
-                    return { ok: false, stage: 'unconfirmed' };
-                }
-                // 新书导入：写前不存在，按新建处理
-                const pending = { kind: 'import-new', expected: { entriesStable: stableStringify(entries) } };
-                const data = { ...content, entries };
-                const posted = await postBook(name, data);
-                if (posted.status === 'sent') {
-                    const back = await readBookFromDiskResult(name, { syncCache: false });
                     if (back.status === 'ok' && stableStringify(back.data) === stableStringify(data)) {
                         return { ok: true, data: back.data, isNew: true };
                     }
-                    unconfirmedStructure.set(name, { opId: ++structureOpSeq, kind: 'import-new', pending });
+                    importReservations.add(name);
+                    unconfirmedStructure.set(name, { opId: ticket.opId, kind: 'import-new', pending });
                     return { ok: false, stage: 'unconfirmed' };
-                }
-                if (posted.status === 'failed') return { ok: false, stage: 'post', error: `HTTP ${posted.httpStatus}` };
-                if (posted.status === 'not-sent') return { ok: false, stage: 'post', error: posted.error };
-                const back = await readBookFromDiskResult(name, { syncCache: false });
-                if (back.status === 'ok' && stableStringify(back.data) === stableStringify(data)) {
-                    return { ok: true, data: back.data, isNew: true };
-                }
-                unconfirmedStructure.set(name, { opId: ++structureOpSeq, kind: 'import-new', pending });
-                return { ok: false, stage: 'unconfirmed' };
-            });
+                });
                 if (!result.ok) {
                     if (result.stage === 'unconfirmed') toastr.warning('导入结果未确认，已保留核对信息；请刷新核对后再继续');
                     else if (result.stage === 'context-changed') toastr.warning('上下文已切换，导入取消');
+                    else if (result.stage === 'appeared') toastr.warning(result.error || '同名世界书已出现，请重新确认');
+                    else if (result.stage === 'missing') toastr.warning(result.error || '目标世界书已不存在，导入取消');
+                    else if (result.stage === 'changed') toastr.warning(result.error || '目标世界书已变化，导入取消，请重新确认');
                     else if (result.stage !== 'aborted') toastr.error(`${target ? '更新' : '导入'}失败: ${result.error || '写入未确认'}`);
                     return;
                 }
@@ -2783,6 +2953,7 @@ export const Actions = {
                 await this.loadBook(name);
             } finally {
                 if (result.stage !== 'unconfirmed') EntryWrites.releaseBook(name);
+                else importReservations.add(name);
             }
         } catch (error) { toastr.error(`${target ? '更新' : '导入'}失败: ${error.message}`); }
     },
@@ -2924,14 +3095,6 @@ export const Actions = {
         bookOperation = 'rename';
         let reserved = false;
         try {
-            // 确认时的目标版本：等待期间外部改动需重新确认
-            let confirmBaseline = null;
-            let ownChanges = new Map();
-            if (useSessions) {
-                const beforeRead = await readBookFromDiskResult(book, { syncCache: false });
-                if (beforeRead.status === 'ok') confirmBaseline = beforeRead.data;
-                ownChanges = this.collectOwnPendingChanges(book);
-            }
             // 预留这本书：等待与改名期间挡住这本书的新写入与旧凭据
             if (EntryWrites.isReserved(book)) {
                 toastr.warning('这本书正在删除或等待核对，请稍后再试');
@@ -2939,6 +3102,20 @@ export const Actions = {
             }
             EntryWrites.reserveBook(book);
             reserved = true;
+            // 确认时的目标版本：等待期间外部改动需重新确认。两种引擎都要先拿到可靠基线。
+            const beforeRead = await readBookFromDiskResult(book, { syncCache: false });
+            if (beforeRead.status === 'error') {
+                toastr.error('无法确认世界书状态，重命名已取消');
+                return;
+            }
+            if (beforeRead.status === 'missing') {
+                this.markBookDeleted(book);
+                reserved = false;
+                toastr.warning('世界书已不存在，重命名取消');
+                return;
+            }
+            const confirmBaseline = beforeRead.data;
+            const ownChanges = this.collectOwnPendingChanges(book);
             // 锁外：只等这本书自己的待写
             try {
                 if (useSessions) await this.flushBookSession(book, { waitForInflight: true });
@@ -2958,11 +3135,14 @@ export const Actions = {
                 const check = await readBookFromDiskResult(newName, { syncCache: false });
                 if (check.status === 'ok') return { ok: false, stage: 'target-exists' };
                 if (check.status === 'error') return { ok: false, stage: 'target-check', error: check.error };
-                if (confirmBaseline) {
-                    const nowRead = await readBookFromDiskResult(book, { syncCache: false });
-                    if (nowRead.status === 'ok' && externalChangeBetween(confirmBaseline, nowRead.data, ownChanges)) {
-                        return { ok: false, stage: 'changed' };
-                    }
+                // 同书未确认的结构操作：锁内只读核对，证据不足不改名
+                const pendingCheck = await this.checkPendingStructureLocked(book);
+                if (!pendingCheck.ok) return { ok: false, stage: 'unconfirmed' };
+                const nowRead = await readBookFromDiskResult(book, { syncCache: false });
+                if (nowRead.status === 'missing') return { ok: false, stage: 'missing', error: '世界书已不存在' };
+                if (nowRead.status === 'error') return { ok: false, stage: 'read', error: nowRead.error };
+                if (externalChangeBetween(confirmBaseline, nowRead.data, ownChanges)) {
+                    return { ok: false, stage: 'changed' };
                 }
                 try {
                     const renamed = await API.renameWorldbook(book, newName);
@@ -2978,6 +3158,13 @@ export const Actions = {
                 else if (result?.stage === 'changed') toastr.warning('世界书在等待期间被改动，重命名取消，请重新确认');
                 else if (result?.stage === 'target-check') toastr.error('无法确认目标名称是否可用，重命名取消');
                 else if (result?.stage === 'reserved') toastr.warning('这本书正在删除或等待核对，请稍后再试');
+                else if (result?.stage === 'unconfirmed') toastr.warning('上一次操作结果仍未确认，请刷新核对后再试');
+                else if (result?.stage === 'read') toastr.error('无法确认世界书状态，重命名已取消' + (result.error ? '：' + result.error : ''));
+                else if (result?.stage === 'missing') {
+                    this.markBookDeleted(book);
+                    reserved = false;
+                    toastr.warning('世界书已不存在，重命名取消');
+                }
                 else toastr.error('重命名失败: ' + (result?.error || '未知错误')
                     + (result?.oldExists || result?.newExists
                         ? `（旧名${result.oldExists ? '仍在' : '已不存在'}，新名${result.newExists ? '已生成' : '未生成'}）` : ''));
@@ -2987,6 +3174,7 @@ export const Actions = {
             this.reviveBook(newName);
             this.markBookDeleted(book);
             EntryWrites.releaseBook(book);
+            importReservations.delete(book);
             reserved = false;
             await this.refreshAllContext();
             await this.loadBook(newName);
