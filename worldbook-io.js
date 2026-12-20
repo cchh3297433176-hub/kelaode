@@ -152,9 +152,16 @@ export async function postBook(name, data) {
  */
 export async function writeBookChecked(name, data, { verify = true, publish = true, batchId = null } = {}) {
     const posted = await postBook(name, data);
-    if (posted.status === 'not-sent') throw new Error('写入参数无效');
-    if (posted.status === 'unknown') throw new Error(`世界书保存请求失败：${posted.error || '结果未知'}`);
-    if (posted.status === 'failed') throw new Error(`保存世界书失败（HTTP ${posted.httpStatus}）`);
+    const failure = message => {
+        const error = new Error(message);
+        error.status = posted.status;
+        error.httpStatus = posted.httpStatus;
+        error.posted = posted;
+        return error;
+    };
+    if (posted.status === 'not-sent') throw failure('写入参数无效');
+    if (posted.status === 'unknown') throw failure(`世界书保存请求失败：${posted.error || '结果未知'}`);
+    if (posted.status === 'failed') throw failure(`保存世界书失败（HTTP ${posted.httpStatus}）`);
 
     if (publish) {
         acceptBookSnapshot(name, data);

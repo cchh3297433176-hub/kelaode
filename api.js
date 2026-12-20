@@ -743,6 +743,7 @@ export const API = {
             listRefreshFailed: extra.listRefreshFailed === true,
             bindingFailed: extra.bindingFailed === true,
             unknown: extra.unknown === true,
+            complete: typeof extra.complete === 'function' ? extra.complete : null,
             stages: { ...stages, ...(extra.stages || {}) },
             pending: extra.pending || [],
         });
@@ -759,6 +760,7 @@ export const API = {
             listRefreshFailed: extra.listRefreshFailed === true,
             bindingFailed: false,
             unknown: false,
+            complete: null,
             stages: { ...stages, ...(extra.stages || {}) },
             pending: extra.pending || [],
         });
@@ -771,6 +773,103 @@ export const API = {
         const opts = options && typeof options === 'object' ? options : {};
         const hasConfirmed = Object.hasOwn(opts, 'baseline');
         const valid = typeof opts.valid === 'function' ? opts.valid : null;
+        // 正常完成与待核对恢复共用同一套绑定/布局迁移：只改仍指旧名的原绑定，不覆盖用户的新选择。
+        const finishBindingsAndLayout = async (scope = null) => {
+            let bindingError = null;
+            try {
+                const context = getContext();
+                const scoped = (key, fallback) => (scope && Object.hasOwn(scope, key) ? scope[key] : fallback);
+                const currentAvatar = scoped('avatar', originalContext.characters?.[originalContext.characterId]?.avatar);
+                const currentChatId = scoped('chatId', context.chatId);
+                const currentChatMetadata = scoped('chatMetadata', context.chatMetadata);
+                const originalPrimary = originalContext.characters?.[originalContext.characterId]?.data?.extensions?.world;
+                if (originalAvatar && currentAvatar === originalAvatar && originalPrimary === oldName) {
+                    await charUpdatePrimaryWorld(newName, originalAvatar);
+                }
+
+                // Migrate auxiliary bindings globally (all characters), only entries still pointing to oldName.
+                const charLore = world_info.charLore || [];
+                let auxModified = false;
+                for (const entry of charLore) {
+                    if (!Array.isArray(entry.extraBooks)) continue;
+                    const next = entry.extraBooks.map(name => (name === oldName ? newName : name));
+                    if (next.some((name, index) => name !== entry.extraBooks[index])) {
+                        entry.extraBooks = next;
+                        auxModified = true;
+                    }
+                }
+                if (auxModified) {
+                    world_info.charLore = charLore;
+                    context.saveSettingsDebounced();
+                }
+
+                // Migrate global bindings only where the user still selected oldName; new choices stay untouched.
+                const globalBindings = selected_world_info || [];
+                let globalModified = false;
+                for (let index = 0; index < globalBindings.length; index += 1) {
+                    if (globalBindings[index] === oldName) {
+                        globalBindings[index] = newName;
+                        globalModified = true;
+                    }
+                }
+                if (globalModified) {
+                    world_info.globalSelect = globalBindings;
+                    context.saveSettingsDebounced();
+                }
+
+                // Migrate chat binding only if it is still the same chat/metadata object and still points to oldName.
+                if (currentChatId === originalChat && currentChatMetadata === originalChatMetadata
+                    && currentChatMetadata?.world_info === oldName) {
+                    currentChatMetadata.world_info = newName;
+                    context.saveMetadataDebounced();
+                }
+
+                // Migrate cache entry to new name, if present
+                if (STATE.boundBooksCache && STATE.boundBooksCache.data?.[oldName]) {
+                    STATE.boundBooksCache.data[newName] = STATE.boundBooksCache.data[oldName];
+                    delete STATE.boundBooksCache.data[oldName];
+                }
+                stages.binding = 'ok';
+                try {
+                    const [{ relinkLayoutBook }, { persistLayoutRelink }] = await Promise.all([
+                        import('./layout-store.js'), import('./layout-runtime.js'),
+                    ]);
+                    await persistLayoutRelink(settings => relinkLayoutBook(settings, oldName, newName, data));
+                    stages.layout = 'ok';
+                } catch {
+                    stages.layout = 'uncertain';
+                    logger.warn('世界书已重命名，但布局身份重新关联未确认');
+                }
+            } catch (error) {
+                bindingError = String(error?.message || error);
+                stages.binding = 'failed';
+                logger.error('Rename failed at binding:', error);
+            }
+            return bindingError;
+        };
+        const completeRecovery = async (scope = null) => {
+            let listRefreshError = null;
+            try {
+                await getContext().updateWorldInfoList();
+                stages.listRefresh = 'ok';
+            } catch (error) {
+                listRefreshError = String(error?.message || error);
+                stages.listRefresh = 'failed';
+            }
+            const bindingError = await finishBindingsAndLayout(scope);
+            const pending = [];
+            if (listRefreshError) pending.push('list-refresh');
+            if (bindingError) pending.push('binding');
+            if (stages.layout === 'uncertain') pending.push('layout');
+            return {
+                ok: !listRefreshError && !bindingError,
+                listRefreshError, bindingError,
+                listRefreshFailed: !!listRefreshError,
+                bindingFailed: !!bindingError,
+                stages: { ...stages },
+                pending,
+            };
+        };
         // 动态导入提前完成，避免写前最后一次复核与首次写入之间再插一段模块加载。
         const { saveBookChecked } = await import('./worldbook-regex.js');
         let data;
@@ -825,12 +924,17 @@ export const API = {
                 await saveBookChecked(newName, data, { verify: false, publish: false });
             } catch (error) {
                 logger.error('Rename failed at write-new:', error);
-                // 写新可能已落盘（POST 成功但回包丢失）：只读核对；内容匹配才认领为本操作生成的新副本。
+                // 明确失败（HTTP 非 2xx / 本地未发送）不得认领，即使别的页面恰好复制了同内容的新名。
+                // 只有真正结果未知（断线/超时/回包丢失）才只读复核，内容匹配才认领为本操作生成的新副本。
+                const failureStatus = error?.status;
+                const explicitFailure = failureStatus === 'failed' || failureStatus === 'not-sent'
+                    || (failureStatus == null && (/HTTP\s+\d{3}/.test(String(error?.message || error))
+                        || /写入参数无效/.test(String(error?.message || error))));
                 let observedExists = null;
                 try {
                     const observed = await readBookFromDisk(newName, { syncCache: false });
                     observedExists = !!observed;
-                    if (observed && stableStringify(observed) === stableStringify(data)) {
+                    if (!explicitFailure && observed && stableStringify(observed) === stableStringify(data)) {
                         verification = observed;
                         stages.writeNew = 'verified-after-unknown';
                     }
@@ -838,7 +942,9 @@ export const API = {
                     stages.writeNew = 'unknown';
                 }
                 if (!verification) {
-                    stages.writeNew = stages.writeNew === 'unknown' ? 'unknown' : 'failed';
+                    stages.writeNew = explicitFailure
+                        ? 'failed'
+                        : (stages.writeNew === 'unknown' ? 'unknown' : 'failed');
                     return report('write-new', error, true, observedExists, {
                         stages: { writeNew: stages.writeNew },
                     });
@@ -959,6 +1065,7 @@ export const API = {
                     stages.deleteOld = 'unknown';
                     return report('delete-old-unknown', deleteError || '删除结果未确认，且复核读取失败', null, null, {
                         newOwned, data, unknown: true,
+                        complete: completeRecovery,
                         stages: { writeNew: stages.writeNew, deleteOld: 'unknown', listRefresh: 'pending' },
                         pending: ['delete-old'],
                     });
@@ -1001,67 +1108,7 @@ export const API = {
             }
 
             // 绑定迁移与布局联动：与文件删除/书单刷新分开记录，失败不否认已确认的文件结果。
-            let bindingError = null;
-            try {
-                const context = getContext();
-                // Do not rebind a different card if the user switched while copying.
-                if (originalAvatar && originalContext.characters?.[originalContext.characterId]?.data?.extensions?.world === oldName) {
-                    await charUpdatePrimaryWorld(newName, originalAvatar);
-                }
-
-                // Migrate auxiliary bindings globally (all characters)
-                const charLore = world_info.charLore || [];
-                let auxModified = false;
-                for (const entry of charLore) {
-                    if (Array.isArray(entry.extraBooks)) {
-                        const idx = entry.extraBooks.indexOf(oldName);
-                        if (idx !== -1) {
-                            entry.extraBooks[idx] = newName;
-                            auxModified = true;
-                        }
-                    }
-                }
-                if (auxModified) {
-                    world_info.charLore = charLore;
-                    context.saveSettingsDebounced();
-                }
-
-                // Migrate global bindings
-                const globalBindings = selected_world_info || [];
-                const gIdx = globalBindings.indexOf(oldName);
-                if (gIdx !== -1) {
-                    globalBindings[gIdx] = newName;
-                    world_info.globalSelect = globalBindings;
-                    context.saveSettingsDebounced();
-                }
-
-                // Migrate chat binding
-                if (context.chatId === originalChat && context.chatMetadata === originalChatMetadata && context.chatMetadata?.world_info === oldName) {
-                    context.chatMetadata.world_info = newName;
-                    context.saveMetadataDebounced();
-                }
-
-                // Migrate cache entry to new name, if present
-                if (STATE.boundBooksCache && STATE.boundBooksCache.data[oldName]) {
-                    STATE.boundBooksCache.data[newName] = STATE.boundBooksCache.data[oldName];
-                    delete STATE.boundBooksCache.data[oldName];
-                }
-                stages.binding = 'ok';
-                try {
-                    const [{ relinkLayoutBook }, { persistLayoutRelink }] = await Promise.all([
-                        import('./layout-store.js'), import('./layout-runtime.js'),
-                    ]);
-                    await persistLayoutRelink(settings => relinkLayoutBook(settings, oldName, newName, data));
-                    stages.layout = 'ok';
-                } catch {
-                    stages.layout = 'uncertain';
-                    logger.warn('世界书已重命名，但布局身份重新关联未确认');
-                }
-            } catch (error) {
-                bindingError = String(error?.message || error);
-                stages.binding = 'failed';
-                logger.error('Rename failed at binding:', error);
-            }
+            const bindingError = await finishBindingsAndLayout();
             const pending = [];
             if (listRefreshError) pending.push('list-refresh');
             if (bindingError) pending.push('binding');
