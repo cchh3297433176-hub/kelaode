@@ -150,15 +150,16 @@ export async function postBook(name, data) {
  * 受检写入：等原生接口真的返回，检查状态码，再把宿主缓存对齐，最后回读核对。
  * 失败一律抛错，调用方据此保留待写快照与提示。会话路径不走这里，改用 postBook。
  */
-export async function writeBookChecked(name, data, { verify = true } = {}) {
+export async function writeBookChecked(name, data, { verify = true, publish = true, batchId = null } = {}) {
     const posted = await postBook(name, data);
     if (posted.status === 'not-sent') throw new Error('写入参数无效');
     if (posted.status === 'unknown') throw new Error(`世界书保存请求失败：${posted.error || '结果未知'}`);
     if (posted.status === 'failed') throw new Error(`保存世界书失败（HTTP ${posted.httpStatus}）`);
 
-    acceptBookSnapshot(name, data);
-
-    await notifyBookUpdated(name, data);
+    if (publish) {
+        acceptBookSnapshot(name, data);
+        await notifyBookUpdated(name, data, { batchId });
+    }
 
     if (verify) {
         const disk = await readBookFromDisk(name);

@@ -276,9 +276,11 @@ export function indexBook(data) {
     const tagUse = new Map();
     const collidedUids = new Set();
     const table = readEntryTags(data);
-    const source = data?.entries && typeof data.entries === 'object' && !Array.isArray(data.entries)
-        ? data.entries
-        : {};
+    const hasEntries = !!data && typeof data === 'object' && !Array.isArray(data) && Object.hasOwn(data, 'entries');
+    const rawEntries = hasEntries ? data.entries : null;
+    const isPlainMap = !!rawEntries && typeof rawEntries === 'object' && !Array.isArray(rawEntries);
+    if (hasEntries && !isPlainMap) anomalies.push({ kind: 'bad-container' });
+    const source = isPlainMap ? rawEntries : {};
 
     const noteTag = (raw, row, key) => {
         const tag = entryTagOf(raw);

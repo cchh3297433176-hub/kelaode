@@ -206,9 +206,9 @@ function queueWrite(operation) {
 
 export { queueWrite as withWorldbookWriteLock };
 
-export async function saveBookChecked(name, data) {
+export async function saveBookChecked(name, data, options = {}) {
     // 与世界书条目写入共用同一条受检出口：等原生接口返回、看状态、对齐缓存、回读核对
-    return writeBookChecked(name, data);
+    return writeBookChecked(name, data, options);
 }
 
 export function updateBook(name, update) {

@@ -5,7 +5,7 @@ import { getCharaFilename } from '../../../utils.js';
 import { world_info, world_names, selected_world_info } from '../../../world-info.js';
 import { CONFIG, STATE } from './state.js';
 import { logger } from './logger.js';
-import { forgetBook, readBookFromDisk, stableStringify, writeBookChecked } from './worldbook-io.js';
+import { forgetBook, postBook, readBookFromDisk, stableStringify, writeBookChecked } from './worldbook-io.js';
 import { ENTRY_TAG, entryFingerprint, freshTag, parseUid, planEntryDiff } from './worldbook-identity.js';
 
 // 条目自身的真实标记（空串/非字符串视为没有）。结构入口只用它做老数据的兜底判断。
@@ -636,28 +636,131 @@ export const API = {
     },
 
     async createWorldbook(name) {
-        await writeBookChecked(name, { entries: {} }, { verify: false });
-        await getContext().updateWorldInfoList();
+        const data = { entries: {} };
+        let posted;
+        try {
+            posted = await postBook(name, data);
+        } catch (error) {
+            posted = { status: 'unknown', error: String(error?.message || error) };
+        }
+        if (posted.status === 'not-sent') {
+            return { ok: false, stage: 'create', created: false, error: posted.error || '写入参数无效' };
+        }
+        if (posted.status === 'failed') {
+            return { ok: false, stage: 'create', created: false, httpStatus: posted.httpStatus, error: `HTTP ${posted.httpStatus}` };
+        }
+        // 文件结果单独核对：edit 明确成功或回包丢失，都以权威读回的文件内容为准，不能只看请求状态。
+        let read = null;
+        try {
+            read = await readBookFromDisk(name, { syncCache: false });
+        } catch (error) {
+            return {
+                ok: false, stage: 'verify', created: null, pending: true, posted: posted.status,
+                error: '无法核对新建结果：' + String(error?.message || error),
+            };
+        }
+        if (!read) {
+            return {
+                ok: false, stage: 'create', created: false,
+                error: posted.status === 'unknown'
+                    ? `新建请求结果未知且文件不存在：${posted.error || '未知错误'}`
+                    : '写入后读不到新世界书',
+            };
+        }
+        if (stableStringify(read) !== stableStringify(data)) {
+            return {
+                ok: false, stage: 'verify', created: false, newExists: true,
+                error: '新世界书内容与写入不一致，未认领',
+            };
+        }
+        let listRefreshError = null;
+        try {
+            await getContext().updateWorldInfoList();
+        } catch (error) {
+            // 文件已确认创建；书单刷新失败单独上报，不把已落盘的新书说成创建失败。
+            listRefreshError = String(error?.message || error);
+        }
+        return { ok: true, stage: 'created', created: true, data: read, listRefreshError };
     },
-    async deleteWorldbook(name) {
-        const response = await fetch('/api/worldinfo/delete', {
-            method: 'POST',
-            headers: getContext().getRequestHeaders(),
-            body: JSON.stringify({ name }),
-        });
-        if (!response.ok) throw new Error('删除世界书失败（HTTP ' + response.status + '）');
+    async deleteWorldbook(name, options = {}) {
+        const structured = !!(options && options.structured);
+        let response;
+        try {
+            response = await fetch('/api/worldinfo/delete', {
+                method: 'POST',
+                headers: getContext().getRequestHeaders(),
+                body: JSON.stringify({ name }),
+            });
+        } catch (error) {
+            if (structured) return { ok: false, stage: 'request', unknown: true, error: String(error?.message || error) };
+            throw error;
+        }
+        if (!response.ok) {
+            const error = new Error('删除世界书失败（HTTP ' + response.status + '）');
+            if (structured) return { ok: false, stage: 'request', httpStatus: response.status, error: error.message };
+            throw error;
+        }
+        // 文件删除已确认后，缓存清理和书单刷新分开记录；刷新失败不改写删除已成功的事实。
         forgetBook(name);
-        await getContext().updateWorldInfoList();
         invalidateBoundBooksCache();
+        let listRefreshError = null;
+        try {
+            await getContext().updateWorldInfoList();
+        } catch (error) {
+            listRefreshError = String(error?.message || error);
+            if (!structured) throw error;
+        }
+        if (structured) {
+            return {
+                ok: !listRefreshError, stage: listRefreshError ? 'list-refresh' : 'deleted',
+                fileDeleted: true, oldExists: false, listRefreshError,
+            };
+        }
+        return true;
     },
     /**
-     * 改名：先读旧书 → 写新名 → 读回核对 → 删前复核旧书 → 删旧 → 迁移绑定/布局。
-     * 不吞错：返回 { ok:true } 或 { ok:false, stage, error, oldExists, newExists }。
-     * 写新失败不删旧；删旧失败保留副本并如实报告两名状态，不自动删副本或重跑。
+     * 改名：锁内只做检查、发送与只读核对；文件删除、书单刷新、绑定迁移分开记录。
+     * 缓存与通知交给调用方在锁外按确认结果发布；写新失败不删旧，删旧失败保留副本并报告真实状态。
      */
     async renameWorldbook(oldName, newName, options = {}) {
-        const report = (stage, error, oldExists, newExists) => ({
-            ok: false, stage, error: String(error?.message || error), oldExists: !!oldExists, newExists: !!newExists,
+        const stages = {
+            writeNew: 'not-attempted',
+            deleteOld: 'not-attempted',
+            listRefresh: 'not-attempted',
+            binding: 'not-attempted',
+            layout: 'not-attempted',
+        };
+        const report = (stage, error, oldExists, newExists, extra = {}) => ({
+            ok: false,
+            stage,
+            error: String(error?.message || error || ''),
+            oldExists: oldExists === null ? null : !!oldExists,
+            newExists: newExists === null ? null : !!newExists,
+            oldDeleted: extra.oldDeleted === true,
+            oldReplaced: extra.oldReplaced === true,
+            newOwned: extra.newOwned === true,
+            data: extra.newOwned ? (extra.data ?? null) : null,
+            listRefreshFailed: extra.listRefreshFailed === true,
+            bindingFailed: extra.bindingFailed === true,
+            unknown: extra.unknown === true,
+            stages: { ...stages, ...(extra.stages || {}) },
+            pending: extra.pending || [],
+        });
+        const success = (data, extra = {}) => ({
+            ok: true,
+            stage: 'renamed',
+            error: '',
+            oldExists: false,
+            newExists: true,
+            oldDeleted: true,
+            oldReplaced: false,
+            newOwned: true,
+            data,
+            listRefreshFailed: extra.listRefreshFailed === true,
+            bindingFailed: false,
+            unknown: false,
+            stages: { ...stages, ...(extra.stages || {}) },
+            pending: extra.pending || [],
         });
         if (!oldName || !newName) return report('read-old', '世界书名不能为空', false, false);
         if (oldName === newName) return report('read-old', '新旧名称相同', true, true);
@@ -679,7 +782,7 @@ export const API = {
                 // 调用方确认过的版本是唯一基线；API 自己的读取只做复核，不能拿替换后的旧书当新基线。
                 data = opts.baseline;
             } else {
-                data = await readBookFromDisk(oldName);
+                data = await readBookFromDisk(oldName, { syncCache: false });
             }
         } catch (error) {
             return report('read-old', error, true, false);
@@ -700,7 +803,7 @@ export const API = {
             // 紧贴写新前复核：旧书仍是已确认版本、目标名仍明确缺失、发起页仍有效；任一失败都不写不删。
             let oldBeforeWrite = null;
             try {
-                oldBeforeWrite = await readBookFromDisk(oldName);
+                oldBeforeWrite = await readBookFromDisk(oldName, { syncCache: false });
             } catch (error) {
                 return report('read-old', '写前复核旧书失败：' + String(error?.message || error), true, false);
             }
@@ -710,64 +813,195 @@ export const API = {
             }
             let targetBeforeWrite = null;
             try {
-                targetBeforeWrite = await readBookFromDisk(newName);
+                targetBeforeWrite = await readBookFromDisk(newName, { syncCache: false });
             } catch (error) {
                 return report('target-check', '写前复核目标名称失败：' + String(error?.message || error), true, false);
             }
             if (targetBeforeWrite) return report('target-exists', '目标名称已存在', true, true);
             if (valid && !valid()) return report('changed', '页面或上下文已切换，重命名取消', true, false);
-            try {
-                await saveBookChecked(newName, data);
-            } catch (error) {
-                logger.error('Rename failed at write-new:', error);
-                // 写新可能已部分落盘（POST 成功但读回核对失败）：如实报告新名是否存在
-                let newExists = false;
-                try { newExists = !!(await readBookFromDisk(newName)); } catch { newExists = true; }
-                return report('write-new', error, true, newExists);
-            }
-            // 写新并读回核对：不一致就保留旧书，报告新名已生成但未通过核对
             let verification = null;
             try {
-                verification = await readBookFromDisk(newName);
+                // 锁内只写文件与核对；发布缓存/通知由 Actions 在锁外完成。
+                await saveBookChecked(newName, data, { verify: false, publish: false });
             } catch (error) {
-                return report('verify-new', error, true, true);
+                logger.error('Rename failed at write-new:', error);
+                // 写新可能已落盘（POST 成功但回包丢失）：只读核对；内容匹配才认领为本操作生成的新副本。
+                let observedExists = null;
+                try {
+                    const observed = await readBookFromDisk(newName, { syncCache: false });
+                    observedExists = !!observed;
+                    if (observed && stableStringify(observed) === stableStringify(data)) {
+                        verification = observed;
+                        stages.writeNew = 'verified-after-unknown';
+                    }
+                } catch {
+                    stages.writeNew = 'unknown';
+                }
+                if (!verification) {
+                    stages.writeNew = stages.writeNew === 'unknown' ? 'unknown' : 'failed';
+                    return report('write-new', error, true, observedExists, {
+                        stages: { writeNew: stages.writeNew },
+                    });
+                }
             }
+            // 写新并读回核对：不一致就保留旧书，不能把未核对数据当成新实例发布
             if (!verification) {
-                return report('verify-new', '新书写入后读取不到，已保留原书', true, false);
+                try {
+                    verification = await readBookFromDisk(newName, { syncCache: false });
+                } catch (error) {
+                    stages.writeNew = 'unknown';
+                    return report('verify-new', error, true, null, { stages: { writeNew: 'unknown' } });
+                }
+                if (!verification) {
+                    stages.writeNew = 'failed';
+                    return report('verify-new', '新书写入后读取不到，已保留原书', true, false, { stages: { writeNew: 'failed' } });
+                }
+                if (stableStringify(verification) !== stableStringify(data)) {
+                    stages.writeNew = 'mismatch';
+                    return report('verify-new', '新书未通过读回核对，已保留原书', true, true, { stages: { writeNew: 'mismatch' } });
+                }
+                stages.writeNew = 'ok';
             }
-            if (stableStringify(verification) !== stableStringify(data)) {
-                return report('verify-new', '新书未通过读回核对，已保留原书', true, true);
-            }
+            data = verification;
+            const newOwned = true;
             // 删旧前复核旧书：旧书已被外部改过或不存在就不删，保留两份并报告
             let oldCheck = null;
             try {
-                oldCheck = await readBookFromDisk(oldName);
+                oldCheck = await readBookFromDisk(oldName, { syncCache: false });
             } catch (error) {
-                return report('delete-old', '删旧前复核失败：' + String(error?.message || error), true, true);
+                return report('delete-old', '删旧前复核失败：' + String(error?.message || error), true, true, {
+                    newOwned, data, stages: { writeNew: stages.writeNew },
+                });
             }
-            if (!oldCheck) return report('delete-old', '旧书已不存在，未删除', false, true);
+            if (!oldCheck) {
+                return report('delete-old', '旧书已不存在，未删除', false, true, {
+                    newOwned, data, oldDeleted: true, stages: { writeNew: stages.writeNew, deleteOld: 'missing' },
+                });
+            }
             if (stableStringify(oldCheck) !== stableStringify(data)) {
-                return report('delete-old', '旧书在重命名期间被修改，未删除', true, true);
+                return report('delete-old', '旧书在重命名期间被修改，未删除', true, true, {
+                    newOwned, data, stages: { writeNew: stages.writeNew },
+                });
             }
             // 旧书复核之后、真正删旧之前再确认新副本仍在且仍是写入的那份，失败保留旧书与副本。
             let newBeforeDelete = null;
             try {
-                newBeforeDelete = await readBookFromDisk(newName);
+                newBeforeDelete = await readBookFromDisk(newName, { syncCache: false });
             } catch (error) {
-                return report('delete-old', '删旧前复核新书失败：' + String(error?.message || error), true, true);
+                return report('delete-old', '删旧前复核新书失败：' + String(error?.message || error), true, true, {
+                    newOwned, data, stages: { writeNew: stages.writeNew },
+                });
             }
             if (!newBeforeDelete || stableStringify(newBeforeDelete) !== stableStringify(data)) {
-                return report('delete-old', '新书在删旧前被修改或删除，未删除旧书', true, !!newBeforeDelete);
+                return report('delete-old', '新书在删旧前被修改或删除，未删除旧书', true, !!newBeforeDelete, {
+                    stages: { writeNew: stages.writeNew },
+                });
             }
+            let deleteOutcome = null;
+            let deleteThrown = null;
             try {
-                await this.deleteWorldbook(oldName);
+                deleteOutcome = await this.deleteWorldbook(oldName, { structured: true });
             } catch (error) {
-                logger.error('Rename failed at delete-old:', error);
-                return report('delete-old', error, true, true);
+                deleteThrown = error;
             }
-            invalidateBoundBooksCache();
+            let fileDeleted = false;
+            let unknownDelete = false;
+            let deleteError = null;
+            let listRefreshError = null;
+            if (deleteThrown) {
+                deleteError = String(deleteThrown?.message || deleteThrown);
+                if (/HTTP\s+\d{3}/.test(deleteError)) {
+                    stages.deleteOld = 'failed';
+                    return report('delete-old', deleteError, true, true, {
+                        newOwned, data, stages: { writeNew: stages.writeNew, deleteOld: 'failed' }, pending: ['delete-old'],
+                    });
+                }
+                unknownDelete = true;
+            } else if (deleteOutcome && typeof deleteOutcome === 'object') {
+                if (deleteOutcome.fileDeleted === true) {
+                    fileDeleted = true;
+                    listRefreshError = deleteOutcome.listRefreshError || null;
+                } else if (deleteOutcome.ok === true) {
+                    fileDeleted = true;
+                } else if (deleteOutcome.unknown === true || (deleteOutcome.stage === 'request' && deleteOutcome.httpStatus == null)) {
+                    unknownDelete = true;
+                    deleteError = String(deleteOutcome.error || '删除结果未确认');
+                } else {
+                    stages.deleteOld = 'failed';
+                    deleteError = String(deleteOutcome.error || '删除旧书失败');
+                    return report('delete-old', deleteError, true, true, {
+                        newOwned, data, stages: { writeNew: stages.writeNew, deleteOld: 'failed' }, pending: ['delete-old'],
+                    });
+                }
+            } else if (deleteOutcome === false) {
+                unknownDelete = true;
+                deleteError = '删除结果未确认';
+            } else {
+                // 兼容旧调用桩只返回 true/undefined 的成功语义。
+                fileDeleted = true;
+            }
+            if (unknownDelete) {
+                let oldState = null;
+                let newState = null;
+                try {
+                    const value = await readBookFromDisk(oldName, { syncCache: false });
+                    oldState = { status: value ? 'ok' : 'missing', data: value };
+                } catch (error) {
+                    oldState = { status: 'error', error: String(error?.message || error) };
+                }
+                try {
+                    const value = await readBookFromDisk(newName, { syncCache: false });
+                    newState = { status: value ? 'ok' : 'missing', data: value };
+                } catch (error) {
+                    newState = { status: 'error', error: String(error?.message || error) };
+                }
+                if (oldState.status === 'error' || newState.status === 'error') {
+                    stages.deleteOld = 'unknown';
+                    return report('delete-old-unknown', deleteError || '删除结果未确认，且复核读取失败', null, null, {
+                        newOwned, data, unknown: true,
+                        stages: { writeNew: stages.writeNew, deleteOld: 'unknown', listRefresh: 'pending' },
+                        pending: ['delete-old'],
+                    });
+                }
+                if (oldState.status === 'ok') {
+                    // 旧名仍在：只有内容仍是本操作前的原书，才算删除未生效；
+                    // 若已被删后重建（内容不同），必须作废旧实例，不能让旧凭据写进重建的同名书。
+                    const oldStillOriginal = stableStringify(oldState.data) === stableStringify(data);
+                    const newStillOurs = newState.status === 'ok' && stableStringify(newState.data) === stableStringify(data);
+                    stages.deleteOld = oldStillOriginal ? 'not-deleted' : 'replaced';
+                    return report('delete-old', oldStillOriginal ? (deleteError || '旧书仍在，未删除') : '旧名已被删除并由其他内容重建，旧实例作废', true, newState.status === 'ok', {
+                        newOwned: newStillOurs, data, oldDeleted: false, oldReplaced: !oldStillOriginal,
+                        stages: { writeNew: stages.writeNew, deleteOld: stages.deleteOld },
+                        pending: oldStillOriginal ? ['delete-old'] : [],
+                    });
+                }
+                fileDeleted = true;
+                const newStillOurs = newState.status === 'ok' && stableStringify(newState.data) === stableStringify(data);
+                if (!newStillOurs) {
+                    stages.deleteOld = 'deleted';
+                    return report('delete-old', '旧书已删除，但新书副本缺失或内容已变化', false, newState.status === 'ok', {
+                        oldDeleted: true, stages: { writeNew: stages.writeNew, deleteOld: 'deleted' }, pending: ['new-copy'],
+                    });
+                }
+                // 读到旧名明确缺失且新副本仍匹配：补做回包丢失跳过的缓存清理与书单刷新。
+                forgetBook(oldName);
+                invalidateBoundBooksCache();
+                try {
+                    await getContext().updateWorldInfoList();
+                    stages.listRefresh = 'ok';
+                } catch (error) {
+                    listRefreshError = String(error?.message || error);
+                    stages.listRefresh = 'failed';
+                }
+            }
+            if (fileDeleted) {
+                stages.deleteOld = 'deleted';
+                if (!listRefreshError && stages.listRefresh === 'not-attempted') stages.listRefresh = 'ok';
+                if (listRefreshError) stages.listRefresh = 'failed';
+            }
 
-            // 绑定迁移与布局联动：失败不误报成功，但副本已可用、旧名已删
+            // 绑定迁移与布局联动：与文件删除/书单刷新分开记录，失败不否认已确认的文件结果。
+            let bindingError = null;
             try {
                 const context = getContext();
                 // Do not rebind a different card if the user switched while copying.
@@ -812,19 +1046,34 @@ export const API = {
                     STATE.boundBooksCache.data[newName] = STATE.boundBooksCache.data[oldName];
                     delete STATE.boundBooksCache.data[oldName];
                 }
+                stages.binding = 'ok';
                 try {
                     const [{ relinkLayoutBook }, { persistLayoutRelink }] = await Promise.all([
                         import('./layout-store.js'), import('./layout-runtime.js'),
                     ]);
                     await persistLayoutRelink(settings => relinkLayoutBook(settings, oldName, newName, data));
+                    stages.layout = 'ok';
                 } catch {
+                    stages.layout = 'uncertain';
                     logger.warn('世界书已重命名，但布局身份重新关联未确认');
                 }
             } catch (error) {
+                bindingError = String(error?.message || error);
+                stages.binding = 'failed';
                 logger.error('Rename failed at binding:', error);
-                return report('binding', error, false, true);
             }
-            return { ok: true, oldExists: false, newExists: true };
+            const pending = [];
+            if (listRefreshError) pending.push('list-refresh');
+            if (bindingError) pending.push('binding');
+            if (bindingError || listRefreshError) {
+                return report(bindingError ? 'binding' : 'list-refresh', bindingError || listRefreshError, false, true, {
+                    newOwned: true, data, oldDeleted: true,
+                    listRefreshFailed: !!listRefreshError, bindingFailed: !!bindingError,
+                    stages, pending,
+                });
+            }
+            if (stages.layout === 'uncertain') pending.push('layout');
+            return success(data, { listRefreshFailed: false, stages, pending });
         } finally {
             loader.remove();
         }

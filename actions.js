@@ -53,6 +53,9 @@ function settleUnconfirmedStructure(book) {
 }
 // 删除结果未知的书：保留预留，直到一次权威读确认它还在或已经不在。
 const pendingDeletes = new Map();
+// 改名删旧回包/复核未知、新建落盘结果未知：保留预留与待核对信息，后续权威读结清，绝不自动重放。
+const pendingRenames = new Map();
+const pendingCreates = new Map();
 let structureOpSeq = 0;
 
 /** 当前面板里实际显示的那本书的列表；只有同书实例、同加载意图且仍持有写权时才拿来重建观测。 */
@@ -117,12 +120,23 @@ function externalChangeBetween(baseline, current, own = null) {
     const after = indexBook(current || {});
     // indexBook 会跳过非法 UID、键/UID 错位、重复 UID 和坏条目行；
     // 版本对照必须同时看原始键集合与被索引排除的行，不能因为异常行不参与写入就当成没变。
-    const rawEntriesOf = data => {
-        const rows = data && typeof data === 'object' && !Array.isArray(data) ? data.entries : null;
-        return rows && typeof rows === 'object' && !Array.isArray(rows) ? rows : {};
+    const containerOf = data => {
+        if (!data || typeof data !== 'object' || Array.isArray(data) || !Object.hasOwn(data, 'entries')) {
+            return { kind: 'missing', value: undefined };
+        }
+        const rows = data.entries;
+        if (rows && typeof rows === 'object' && !Array.isArray(rows)) return { kind: 'map', value: rows };
+        return { kind: 'raw', value: rows };
     };
-    const beforeRaw = rawEntriesOf(baseline);
-    const afterRaw = rawEntriesOf(current);
+    const beforeContainer = containerOf(baseline);
+    const afterContainer = containerOf(current);
+    // entries 缺失、非普通映射（数组/null/原始值）与合法对象是不同形态；
+    // 非普通映射按原值对照，不能把数组等异常容器当成空书而放行覆盖/删除/改名。
+    if (beforeContainer.kind !== afterContainer.kind) return true;
+    if (beforeContainer.kind === 'raw'
+        && stableStringify(beforeContainer.value) !== stableStringify(afterContainer.value)) return true;
+    const beforeRaw = beforeContainer.kind === 'map' ? beforeContainer.value : {};
+    const afterRaw = afterContainer.kind === 'map' ? afterContainer.value : {};
     const beforeKeys = Object.keys(beforeRaw).sort();
     const afterKeys = Object.keys(afterRaw).sort();
     if (beforeKeys.length !== afterKeys.length || beforeKeys.some((key, index) => key !== afterKeys[index])) return true;
@@ -1140,6 +1154,8 @@ export const Actions = {
         deletedBooks.add(book);
         unconfirmedStructure.delete(book);
         pendingDeletes.delete(book);
+        pendingRenames.delete(book);
+        pendingCreates.delete(book);
         importReservations.delete(book);
         EntryWrites.releaseBook(book);
         // 这本书挂起的加载意图立即失效：迟到的读回不能再授权写权，别的书不受影响
@@ -1171,8 +1187,105 @@ export const Actions = {
         EntryWrites.invalidateBook(book);
         unconfirmedStructure.delete(book);
         pendingDeletes.delete(book);
+        pendingRenames.delete(book);
+        pendingCreates.delete(book);
         importReservations.delete(book);
         EntryWrites.releaseBook(book);
+    },
+
+    /**
+     * 新建结果未知时只读核对：明确已有匹配的空书才认领一次；明确不存在才解除占用允许重试。
+     * 读取仍失败就保留待核对与预留，禁止自动重发。
+     */
+    async reconcilePendingCreate(name) {
+        const pending = pendingCreates.get(name);
+        if (!pending) return { ok: true, idle: true };
+        let read;
+        try {
+            read = await readBookFromDiskResult(name, { syncCache: false });
+        } catch (error) {
+            return { ok: false, stage: 'unknown', error: String(error?.message || error) };
+        }
+        if (read.status === 'error') return { ok: false, stage: 'unknown', error: read.error };
+        if (read.status === 'missing') {
+            pendingCreates.delete(name);
+            EntryWrites.releaseBook(name);
+            return { ok: true, created: false };
+        }
+        if (stableStringify(read.data) !== stableStringify({ entries: {} })) {
+            pendingCreates.delete(name);
+            EntryWrites.releaseBook(name);
+            return { ok: false, stage: 'conflict', exists: true };
+        }
+        pendingCreates.delete(name);
+        this.reviveBook(name);
+        EntryWrites.releaseBook(name);
+        acceptBookSnapshot(name, read.data);
+        await notifyBookUpdated(name, read.data, {
+            incarnation: incarnationOf(name),
+            instanceId: sessions.get(name)?.instanceId ?? 0,
+            batchId: pending.batchId,
+        }).catch(() => {});
+        return { ok: true, created: true, data: read.data };
+    },
+
+    /**
+     * 改名删旧结果未知后的只读恢复：同时复核旧名与新名。
+     * 旧名仍在 → 删除未生效，释放旧名占用；旧名已缺且新副本仍匹配 → 结清旧实例并认领新实例一次。
+     */
+    async reconcilePendingRename(oldName) {
+        const pending = pendingRenames.get(oldName);
+        if (!pending) return { ok: true, idle: true };
+        let oldRead;
+        let newRead;
+        try {
+            oldRead = await readBookFromDiskResult(oldName, { syncCache: false });
+            newRead = await readBookFromDiskResult(pending.newName, { syncCache: false });
+        } catch (error) {
+            return { ok: false, stage: 'unknown', error: String(error?.message || error) };
+        }
+        if (oldRead.status === 'error' || newRead.status === 'error') {
+            return { ok: false, stage: 'unknown', error: oldRead.error || newRead.error };
+        }
+        const newExists = newRead.status === 'ok';
+        const newOwned = newExists && !!pending.data
+            && stableStringify(newRead.data) === stableStringify(pending.data);
+        pendingRenames.delete(oldName);
+        if (oldRead.status === 'ok') {
+            const oldUnchanged = !!pending.data
+                && stableStringify(oldRead.data) === stableStringify(pending.data);
+            if (oldUnchanged) {
+                // 删除没有生效：原书仍在，只释放它的未知占用，旧页可以继续编辑原书。
+                EntryWrites.releaseBook(oldName);
+            } else {
+                // 删后又被别的页面同名重建：作废旧实例和旧凭据，但保留重建出来的新书。
+                this.reviveBook(oldName);
+            }
+            if (newOwned) {
+                this.reviveBook(pending.newName);
+                EntryWrites.releaseBook(pending.newName);
+                acceptBookSnapshot(pending.newName, newRead.data);
+                await notifyBookUpdated(pending.newName, newRead.data, {
+                    incarnation: incarnationOf(pending.newName),
+                    instanceId: sessions.get(pending.newName)?.instanceId ?? 0,
+                    batchId: pending.batchId,
+                }).catch(() => {});
+            }
+            return { ok: true, oldExists: true, oldUnchanged, oldReplaced: !oldUnchanged, newExists, newOwned };
+        }
+        // 权威读确认旧名已不存在：即使之前通知/绑定未完成，也必须作废旧实例并保留可恢复草稿。
+        this.markBookDeleted(oldName);
+        if (newOwned) {
+            this.reviveBook(pending.newName);
+            EntryWrites.releaseBook(pending.newName);
+            acceptBookSnapshot(pending.newName, newRead.data);
+            await notifyBookUpdated(pending.newName, newRead.data, {
+                incarnation: incarnationOf(pending.newName),
+                instanceId: sessions.get(pending.newName)?.instanceId ?? 0,
+                batchId: pending.batchId,
+            }).catch(() => {});
+        }
+        return { ok: newOwned, oldExists: false, newExists, newOwned };
     },
 
     isBookAlive(book) {
@@ -1340,6 +1453,13 @@ export const Actions = {
 
     async loadBook(name) {
         if (!name) return;
+        // 未知的新建/改名结果先按权威读结清一次；读取仍失败时保持待核对，不抢写也不重放。
+        if (pendingCreates.has(name)) await this.reconcilePendingCreate(name);
+        if (pendingRenames.size) {
+            for (const [oldName, pending] of [...pendingRenames.entries()]) {
+                if (name === oldName || name === pending.newName) await this.reconcilePendingRename(oldName);
+            }
+        }
         if (!this.isBookAlive(name)) {
             logger.warn(`拒绝加载已删除的世界书："${name}"`);
             return;
@@ -3079,13 +3199,26 @@ export const Actions = {
     async actionCreateNew() {
         const name = prompt("请输入新世界书名称:");
         if (!name) return;
-        if (STATE.allBookNames.includes(name)) return toastr.warning("该名称已存在");
         if (bookOperation) return toastr.warning('上一个世界书操作还没完成');
+        if (pendingCreates.has(name)) {
+            const settled = await this.reconcilePendingCreate(name);
+            if (pendingCreates.has(name)) {
+                toastr.warning('该名称的新建结果仍未确认，请刷新核对后再试');
+                return;
+            }
+            if (settled?.created) {
+                toastr.warning('该名称已存在');
+                await this.refreshAllContext();
+                return;
+            }
+        }
+        if (STATE.allBookNames.includes(name)) return toastr.warning("该名称已存在");
         const contextTicket = capturePageTicket();
         const contextCurrent = () => pageTicketCurrent(contextTicket);
+        const batchId = 'create-' + (++structureOpSeq);
         bookOperation = 'create';
         try {
-            // 锁内查重：不靠旧列表，权威读确认名称确实不存在才建
+            // 锁内只做查重、发送与只读核对；缓存与通知在锁外按已核对结果发布。
             const result = await withWorldbookWriteLock(async () => {
                 if (!contextCurrent()) return { ok: false, stage: 'context-changed' };
                 const read = await readBookFromDiskResult(name, { syncCache: false });
@@ -3093,15 +3226,41 @@ export const Actions = {
                 if (read.status === 'error') throw new Error('无法确认名称是否可用：' + read.error);
                 // 权威读返回后、创建请求发送前复核原页面；过期零写。
                 if (!contextCurrent()) return { ok: false, stage: 'context-changed' };
-                await API.createWorldbook(name);
-                return { ok: true };
+                if (EntryWrites.isReserved(name)) return { ok: false, stage: 'reserved' };
+                return API.createWorldbook(name);
             });
-            if (!result?.ok) {
-                if (result?.stage === 'context-changed') toastr.warning('上下文已切换，新建取消');
+            if (result?.stage === 'context-changed') {
+                toastr.warning('上下文已切换，新建取消');
                 return;
             }
+            if (result?.stage === 'reserved') {
+                toastr.warning('这本书正在删除或等待核对，请稍后再试');
+                return;
+            }
+            const legacySuccess = result === true;
+            if (!legacySuccess && result?.ok !== true) {
+                if (result?.pending || result?.created === null) {
+                    pendingCreates.set(name, { at: Date.now(), batchId });
+                    EntryWrites.reserveBook(name);
+                    toastr.warning('新建结果未确认，已保留核对信息；请刷新核对后再试');
+                    return;
+                }
+                throw new Error(result?.error || '新建未确认');
+            }
             const followPage = contextCurrent();
+            const data = legacySuccess ? null : (result?.data || null);
             this.reviveBook(name);
+            if (data) {
+                acceptBookSnapshot(name, data);
+                await notifyBookUpdated(name, data, {
+                    incarnation: incarnationOf(name),
+                    instanceId: sessions.get(name)?.instanceId ?? 0,
+                    batchId,
+                }).catch(() => {});
+            }
+            if (result?.listRefreshError) {
+                toastr.warning('世界书已创建，但刷新世界书列表失败：' + result.listRefreshError);
+            }
             await this.refreshAllContext();
             if (followPage && contextCurrent()) await this.loadBook(name);
         } catch (e) { toastr.error("创建失败: " + e.message); }
@@ -3139,6 +3298,14 @@ export const Actions = {
     },
 
     async actionRename() {
+        if (STATE.currentBookName && pendingRenames.has(STATE.currentBookName)) {
+            const oldName = STATE.currentBookName;
+            await this.reconcilePendingRename(oldName);
+            if (pendingRenames.has(oldName)) {
+                toastr.warning('上一次重命名结果仍未确认，请刷新核对后再试');
+                return;
+            }
+        }
         if (!STATE.currentBookName) return;
         // 目标在确认前就锁死：之后即便切了书，也只改这一本
         const target = this.verifiedEntryTarget('rename-book');
@@ -3154,6 +3321,7 @@ export const Actions = {
         const contextTicket = capturePageTicket();
         const contextCurrent = () => pageTicketCurrent(contextTicket)
             && EntryWrites.stillOwned(target, { ignoreReservation: true });
+        const renameBatchId = 'rename-' + (++structureOpSeq);
 
         bookOperation = 'rename';
         let reserved = false;
@@ -3221,35 +3389,80 @@ export const Actions = {
                     return { ok: false, stage: 'rename', error: String(error?.message || error) };
                 }
             });
-            if (!result?.ok) {
+            if (result?.stage === 'missing') {
+                this.markBookDeleted(book);
+                reserved = false;
+                toastr.warning('世界书已不存在，重命名取消');
+                return;
+            }
+            const unknown = result?.unknown === true || result?.stage === 'delete-old-unknown';
+            if (unknown) {
+                // 旧名删除结果读不清：保留预留与待核对信息，旧页写权继续被封住，禁止自动重放。
+                pendingRenames.set(book, {
+                    newName,
+                    data: result?.data ?? null,
+                    at: Date.now(),
+                    batchId: renameBatchId,
+                });
+                toastr.warning('重命名结果未确认，已保留核对信息；旧书暂不可写，请刷新核对后再试');
+                return;
+            }
+            const okResult = result === true || result?.ok === true;
+            const legacySuccess = okResult && result?.oldDeleted === undefined && result?.newOwned === undefined;
+            const newOwned = legacySuccess || result?.newOwned === true;
+            const oldDeleted = legacySuccess || result?.oldDeleted === true;
+            const publishData = newOwned && result?.data ? result.data : null;
+            const settledToNew = newOwned && oldDeleted;
+            const followPage = contextCurrent();
+            if (newOwned) this.reviveBook(newName);
+            if (result?.oldReplaced === true) {
+                // 旧名还在，但内容已不是本操作前的原书：作废旧实例与旧凭据，保留重建出的新书。
+                this.reviveBook(book);
+                EntryWrites.releaseBook(book);
+                importReservations.delete(book);
+                reserved = false;
+            }
+            if (oldDeleted) {
+                this.markBookDeleted(book);
+                EntryWrites.releaseBook(book);
+                importReservations.delete(book);
+                reserved = false;
+            }
+            // 旧名已删时当前书可能已被清空；先冻结结算后的页面票据，再发布通知，监听器切页也不能被抢回。
+            const afterSettleTicket = capturePageTicket();
+            if (publishData) {
+                acceptBookSnapshot(newName, publishData);
+                await notifyBookUpdated(newName, publishData, {
+                    incarnation: incarnationOf(newName),
+                    instanceId: sessions.get(newName)?.instanceId ?? 0,
+                    batchId: renameBatchId,
+                }).catch(() => {});
+            }
+            if (settledToNew) {
+                await this.refreshAllContext();
+                if (followPage && pageTicketCurrent(afterSettleTicket)) await this.loadBook(newName);
+            }
+            if (!okResult) {
                 if (result?.stage === 'target-exists') toastr.warning('目标名称已存在');
                 else if (result?.stage === 'changed' || result?.stage === 'old-changed') toastr.warning('世界书或页面已变化，重命名取消，请重新确认');
                 else if (result?.stage === 'target-check') toastr.error('无法确认目标名称是否可用，重命名取消');
                 else if (result?.stage === 'reserved') toastr.warning('这本书正在删除或等待核对，请稍后再试');
                 else if (result?.stage === 'unconfirmed') toastr.warning('上一次操作结果仍未确认，请刷新核对后再试');
                 else if (result?.stage === 'read') toastr.error('无法确认世界书状态，重命名已取消' + (result.error ? '：' + result.error : ''));
-                else if (result?.stage === 'missing') {
-                    this.markBookDeleted(book);
-                    reserved = false;
-                    toastr.warning('世界书已不存在，重命名取消');
+                else if (result?.oldReplaced === true) toastr.warning('旧名已被删除并由其他内容重建，旧实例已作废；新副本保留');
+                else if (result?.stage === 'binding' || result?.stage === 'list-refresh') {
+                    const what = result.stage === 'binding' ? '绑定迁移' : '刷新世界书列表';
+                    toastr.error('世界书文件已重命名，但' + what + '待处理：' + (result.error || '未知错误'));
                 }
                 else toastr.error('重命名失败: ' + (result?.error || '未知错误')
                     + (result?.oldExists || result?.newExists
                         ? `（旧名${result.oldExists ? '仍在' : '已不存在'}，新名${result.newExists ? '已生成' : '未生成'}）` : ''));
-                return;
             }
-            // 成功：新名是独立实例；旧名失效并作废
-            const followPage = contextCurrent();
-            this.reviveBook(newName);
-            this.markBookDeleted(book);
-            EntryWrites.releaseBook(book);
-            importReservations.delete(book);
-            reserved = false;
-            const afterSettleTicket = capturePageTicket();
-            await this.refreshAllContext();
-            if (followPage && pageTicketCurrent(afterSettleTicket)) await this.loadBook(newName);
         } catch (e) { toastr.error("重命名失败: " + e.message); }
-        finally { if (reserved) EntryWrites.releaseBook(book); bookOperation = null; }
+        finally {
+            if (reserved && !pendingRenames.has(book)) EntryWrites.releaseBook(book);
+            bookOperation = null;
+        }
     },
 
     getGlobalConfig() {
