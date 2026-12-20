@@ -13,7 +13,7 @@ import { PANEL_FIELDS, SessionStore, entriesFromBookData, normField } from './wo
 import { applySessionWrites, buildSessionPatch, verifySessionPatch } from './worldbook-session-writer.js';
 import { TokenStats } from './worldbook-tokens.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
-import { ENTRY_TAG, captureEntry, captureTarget, indexBook, isSuspectedReplacement, stableStringify } from './worldbook-identity.js';
+import { ENTRY_TAG, captureEntry, captureTarget, entryFingerprint, entrySnapshot, indexBook, isSuspectedReplacement, stableStringify } from './worldbook-identity.js';
 import { checkStructurePostcondition, groupKeyOf, planCopyEntry, planCreateEntry, planDeleteEntries, planFieldChanges, planSortGroups, rekeyEntries } from './worldbook-structure.js';
 import { confirmBookUpdate, pickUpdateBook, requestRegexSync, withWorldbookWriteLock } from './worldbook-regex.js';
 
@@ -58,6 +58,14 @@ const pendingDeletes = new Map();
 // 改名删旧回包/复核未知、新建落盘结果未知：保留预留与待核对信息，后续权威读结清，绝不自动重放。
 const pendingRenames = new Map();
 const pendingCreates = new Map();
+// 写新已落盘但首次读回失败（尚未发删旧）：按新名保存待核对副本，旧书不预留、不阻止继续编辑。
+const pendingNewCopies = new Map();
+function dropPendingNewCopiesFor(book) {
+    if (!book) return;
+    for (const [key, entry] of pendingNewCopies) {
+        if (key === book || entry.oldName === book || entry.newName === book) pendingNewCopies.delete(key);
+    }
+}
 let structureOpSeq = 0;
 
 /** 当前面板里实际显示的那本书的列表；只有同书实例、同加载意图且仍持有写权时才拿来重建观测。 */
@@ -1158,6 +1166,7 @@ export const Actions = {
         pendingDeletes.delete(book);
         if (!keepPendingRename) pendingRenames.delete(book);
         pendingCreates.delete(book);
+        dropPendingNewCopiesFor(book);
         importReservations.delete(book);
         EntryWrites.releaseBook(book);
         // 这本书挂起的加载意图立即失效：迟到的读回不能再授权写权，别的书不受影响
@@ -1191,6 +1200,7 @@ export const Actions = {
         pendingDeletes.delete(book);
         pendingRenames.delete(book);
         pendingCreates.delete(book);
+        dropPendingNewCopiesFor(book);
         importReservations.delete(book);
         EntryWrites.releaseBook(book);
     },
@@ -1353,7 +1363,7 @@ export const Actions = {
                     if (completion.listRefreshError) {
                         toastr.error(`世界书文件已重命名为 "${newName}"，但刷新世界书列表待处理（旧名 "${oldName}"、新名 "${newName}"）：${completion.listRefreshError}`);
                     }
-                    if (completion.bindingError || (completion.pending || []).includes('layout')) {
+                    if (completion.bindingError || (completion.pending || []).some(item => item === 'layout' || item === 'chat-binding')) {
                         toastr.warning(`世界书文件已重命名为 "${newName}"，但绑定或关联待处理（旧名 "${oldName}"、新名 "${newName}"）${completion.bindingError ? '：' + completion.bindingError : ''}`);
                     }
                 } else {
@@ -1370,6 +1380,71 @@ export const Actions = {
                 return { ok: false, stage: 'unknown', error: String(error?.message || error) };
             }
         })();
+        pending.check = work;
+        try {
+            return await work;
+        } finally {
+            if (pending.check === work) delete pending.check;
+        }
+    },
+
+    /**
+     * 写新已落盘但首次读回失败（尚未发删旧）：只读核对新名一次，结清新副本并同步书单。
+     * 旧书与旧绑定原样保留，绝不续删旧名、重发 edit 或改绑；复核再失败则保留记录。
+     */
+    async reconcilePendingNewCopy(newName) {
+        const pending = pendingNewCopies.get(newName);
+        if (!pending) return { ok: true, idle: true };
+        if (pending.check) return pending.check;
+        const work = (async () => {
+            let read;
+            try {
+                read = await readBookFromDiskResult(newName, { syncCache: false });
+            } catch (error) {
+                return { ok: false, stage: 'unknown', error: String(error?.message || error) };
+            }
+            if (pendingNewCopies.get(newName) !== pending) return { ok: true, idle: true, superseded: true };
+            if (read.status === 'error') {
+                toastr.warning(`新书 "${newName}" 的写入结果仍未确认（旧名 "${pending.oldName}" 仍保留），请稍后再刷新核对`);
+                return { ok: false, stage: 'unknown', error: read.error };
+            }
+            if (read.status === 'missing') {
+                pendingNewCopies.delete(newName);
+                toastr.warning(`新书 "${newName}" 未写入（旧名 "${pending.oldName}" 仍保留），可重新发起`);
+                return { ok: true, newExists: false, newOwned: false, verified: true };
+            }
+            const matches = !!pending.data
+                && stableStringify(read.data) === stableStringify(pending.data);
+            pendingNewCopies.delete(newName);
+            if (!matches) {
+                toastr.warning(`新书 "${newName}" 已存在但内容与本次写入不一致（旧名 "${pending.oldName}" 仍保留），未认领`);
+                try { await getContext().updateWorldInfoList(); } catch {}
+                try { await this.refreshAllContext(); } catch {}
+                return { ok: false, stage: 'mismatch', newExists: true, newOwned: false, verified: false };
+            }
+            // 先同步认领新实例与快照；旧书/旧全局/旧聊天/旧角色绑定完全不动，也不发删旧。
+            this.reviveBook(newName);
+            EntryWrites.releaseBook(newName);
+            acceptBookSnapshot(newName, read.data);
+            let listRefreshError = null;
+            try {
+                await getContext().updateWorldInfoList();
+            } catch (error) {
+                listRefreshError = String(error?.message || error);
+            }
+            if (listRefreshError) {
+                toastr.error(`新书 "${newName}" 已核对写入，但刷新世界书列表待处理（旧名 "${pending.oldName}"、新名 "${newName}"）：${listRefreshError}`);
+            } else {
+                toastr.warning(`新书 "${newName}" 已核对写入；旧书 "${pending.oldName}" 仍保留，未迁移旧书绑定`);
+            }
+            await notifyBookUpdated(newName, read.data, {
+                incarnation: incarnationOf(newName),
+                instanceId: sessions.get(newName)?.instanceId ?? 0,
+                batchId: pending.batchId,
+            }).catch(() => {});
+            try { await this.refreshAllContext(); } catch {}
+            return { ok: true, newExists: true, newOwned: true, verified: true, listRefreshError };
+        })().catch(error => ({ ok: false, stage: 'unknown', error: String(error?.message || error) }));
         pending.check = work;
         try {
             return await work;
@@ -1546,6 +1621,13 @@ export const Actions = {
         const requestId = ++loadRequestSeq;
         // 未知的新建/改名结果先按权威读结清一次；读取仍失败时保持待核对，不抢写也不重放。
         if (pendingCreates.has(name)) await this.reconcilePendingCreate(name);
+        if (pendingNewCopies.size) {
+            for (const pending of [...pendingNewCopies.values()]) {
+                if (name === pending.oldName || name === pending.newName) {
+                    await this.reconcilePendingNewCopy(pending.newName);
+                }
+            }
+        }
         if (pendingRenames.size) {
             for (const [oldName, pending] of [...pendingRenames.entries()]) {
                 if (name === oldName || name === pending.newName) await this.reconcilePendingRename(oldName);
@@ -3504,6 +3586,22 @@ export const Actions = {
                 this.markBookDeleted(book);
                 reserved = false;
                 toastr.warning('世界书已不存在，重命名取消');
+                return;
+            }
+            const writePending = result?.newExists === null
+                && result?.stages?.writeNew === 'unknown'
+                && (result?.stage === 'verify-new' || result?.stage === 'write-new')
+                && !!result?.expectedData;
+            if (writePending) {
+                // 尚未发删旧：独立保存新副本待核对状态，旧书不预留、不迁移绑定。
+                pendingNewCopies.set(newName, {
+                    oldName: book,
+                    newName,
+                    data: result.expectedData,
+                    batchId: renameBatchId,
+                    at: Date.now(),
+                });
+                toastr.warning(`新书 "${newName}" 的写入结果待核对（旧名 "${book}" 仍保留）；不会删除旧书，请刷新核对后再确认`);
                 return;
             }
             const unknown = result?.unknown === true || result?.stage === 'delete-old-unknown';

@@ -740,6 +740,7 @@ export const API = {
             oldReplaced: extra.oldReplaced === true,
             newOwned: extra.newOwned === true,
             data: extra.newOwned ? (extra.data ?? null) : null,
+            expectedData: extra.expectedData ?? null,
             listRefreshFailed: extra.listRefreshFailed === true,
             bindingFailed: extra.bindingFailed === true,
             unknown: extra.unknown === true,
@@ -757,6 +758,7 @@ export const API = {
             oldReplaced: false,
             newOwned: true,
             data,
+            expectedData: null,
             listRefreshFailed: extra.listRefreshFailed === true,
             bindingFailed: false,
             unknown: false,
@@ -777,16 +779,18 @@ export const API = {
         const finishBindingsAndLayout = async (scope = null) => {
             let bindingError = null;
             try {
-                const context = getContext();
                 const scoped = (key, fallback) => (scope && Object.hasOwn(scope, key) ? scope[key] : fallback);
+                const scopeChatEligible = !scope
+                    || (scope.chatId === originalChat && scope.chatMetadata === originalChatMetadata);
+                const context = getContext();
                 const currentAvatar = scoped('avatar', originalContext.characters?.[originalContext.characterId]?.avatar);
-                const currentChatId = scoped('chatId', context.chatId);
-                const currentChatMetadata = scoped('chatMetadata', context.chatMetadata);
                 const originalPrimary = originalContext.characters?.[originalContext.characterId]?.data?.extensions?.world;
                 if (originalAvatar && currentAvatar === originalAvatar && originalPrimary === oldName) {
                     await charUpdatePrimaryWorld(newName, originalAvatar);
                 }
 
+                // 角色绑定迁移可能等待；之后的所有修改与保存都用实时上下文重新判定，不拿旧 scope 覆盖新聊天。
+                let liveContext = getContext();
                 // Migrate auxiliary bindings globally (all characters), only entries still pointing to oldName.
                 const charLore = world_info.charLore || [];
                 let auxModified = false;
@@ -800,7 +804,8 @@ export const API = {
                 }
                 if (auxModified) {
                     world_info.charLore = charLore;
-                    context.saveSettingsDebounced();
+                    liveContext = getContext();
+                    liveContext.saveSettingsDebounced();
                 }
 
                 // Migrate global bindings only where the user still selected oldName; new choices stay untouched.
@@ -814,14 +819,22 @@ export const API = {
                 }
                 if (globalModified) {
                     world_info.globalSelect = globalBindings;
-                    context.saveSettingsDebounced();
+                    liveContext = getContext();
+                    liveContext.saveSettingsDebounced();
                 }
 
-                // Migrate chat binding only if it is still the same chat/metadata object and still points to oldName.
-                if (currentChatId === originalChat && currentChatMetadata === originalChatMetadata
-                    && currentChatMetadata?.world_info === oldName) {
-                    currentChatMetadata.world_info = newName;
-                    context.saveMetadataDebounced();
+                // 只迁移仍属于原聊天、原元数据对象且仍指旧名的绑定；等待期间切换后保留当前选择。
+                liveContext = getContext();
+                if (scopeChatEligible && liveContext.chatId === originalChat
+                    && liveContext.chatMetadata === originalChatMetadata
+                    && liveContext.chatMetadata?.world_info === oldName) {
+                    liveContext.chatMetadata.world_info = newName;
+                    liveContext.saveMetadataDebounced();
+                    stages.chat = 'migrated';
+                } else if (scopeChatEligible && originalChatMetadata?.world_info === oldName) {
+                    stages.chat = 'pending';
+                } else {
+                    stages.chat = 'left-as-changed';
                 }
 
                 // Migrate cache entry to new name, if present
@@ -845,7 +858,7 @@ export const API = {
                 stages.binding = 'failed';
                 logger.error('Rename failed at binding:', error);
             }
-            return bindingError;
+            return { bindingError, chatPending: stages.chat === 'pending' };
         };
         const completeRecovery = async (scope = null) => {
             let listRefreshError = null;
@@ -856,16 +869,19 @@ export const API = {
                 listRefreshError = String(error?.message || error);
                 stages.listRefresh = 'failed';
             }
-            const bindingError = await finishBindingsAndLayout(scope);
+            const binding = await finishBindingsAndLayout(scope);
+            const bindingError = binding.bindingError;
             const pending = [];
             if (listRefreshError) pending.push('list-refresh');
             if (bindingError) pending.push('binding');
             if (stages.layout === 'uncertain') pending.push('layout');
+            if (binding.chatPending) pending.push('chat-binding');
             return {
                 ok: !listRefreshError && !bindingError,
                 listRefreshError, bindingError,
                 listRefreshFailed: !!listRefreshError,
                 bindingFailed: !!bindingError,
+                chatBindingPending: binding.chatPending,
                 stages: { ...stages },
                 pending,
             };
@@ -947,6 +963,7 @@ export const API = {
                         : (stages.writeNew === 'unknown' ? 'unknown' : 'failed');
                     return report('write-new', error, true, observedExists, {
                         stages: { writeNew: stages.writeNew },
+                        expectedData: data,
                     });
                 }
             }
@@ -956,7 +973,7 @@ export const API = {
                     verification = await readBookFromDisk(newName, { syncCache: false });
                 } catch (error) {
                     stages.writeNew = 'unknown';
-                    return report('verify-new', error, true, null, { stages: { writeNew: 'unknown' } });
+                    return report('verify-new', error, true, null, { stages: { writeNew: 'unknown' }, expectedData: data });
                 }
                 if (!verification) {
                     stages.writeNew = 'failed';
@@ -1108,14 +1125,17 @@ export const API = {
             }
 
             // 绑定迁移与布局联动：与文件删除/书单刷新分开记录，失败不否认已确认的文件结果。
-            const bindingError = await finishBindingsAndLayout();
+            const binding = await finishBindingsAndLayout();
+            const bindingError = binding.bindingError;
             const pending = [];
             if (listRefreshError) pending.push('list-refresh');
             if (bindingError) pending.push('binding');
-            if (bindingError || listRefreshError) {
-                return report(bindingError ? 'binding' : 'list-refresh', bindingError || listRefreshError, false, true, {
+            if (binding.chatPending) pending.push('chat-binding');
+            if (bindingError || listRefreshError || binding.chatPending) {
+                const message = bindingError || (binding.chatPending ? '聊天绑定在等待期间已切换，待核对' : '') || listRefreshError;
+                return report(bindingError || binding.chatPending ? 'binding' : 'list-refresh', message, false, true, {
                     newOwned: true, data, oldDeleted: true,
-                    listRefreshFailed: !!listRefreshError, bindingFailed: !!bindingError,
+                    listRefreshFailed: !!listRefreshError, bindingFailed: !!bindingError || binding.chatPending,
                     stages, pending,
                 });
             }
