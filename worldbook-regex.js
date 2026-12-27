@@ -4,7 +4,7 @@ import { worldInfoCache, world_names } from '../../../world-info.js';
 import { power_user } from '../../../power-user.js';
 import { SCRIPT_TYPES, getScriptsByType, saveScriptsByType, getCurrentPresetAPI, getCurrentPresetName } from '../../regex/engine.js';
 import { API } from './api.js';
-import { writeBookChecked } from './worldbook-io.js';
+import { readBookFromDiskResult, writeBookChecked } from './worldbook-io.js';
 import { STATE } from './state.js';
 import { regexWorldbookNames } from './worldbook-chat.js';
 import { OWNER_KEY, readBundle, writeBundle, normalizeRegex, parseRegexImport, isManaged, runtimeCopies, replaceManaged, createRegexId } from './worldbook-regex-core.js';
@@ -248,6 +248,12 @@ export function updateBook(name, update, options = {}) {
     return updateSharedBook(name, update, options);
 }
 
+function newOperationId() {
+    return `regex-op-${createRegexId()}`;
+}
+// 同一次“生成新 ID 并绑定到世界书”的待核对记录：输入与目标相同则沿用原 ID，成功后移除。
+const pendingBinds = new Map();
+
 async function mutateBook(name, update, options = {}) {
     const updated = await updateBook(name, book => {
         const rules = readBundle(book);
@@ -274,6 +280,7 @@ async function editRule(name, original, options = {}) {
     const ticket = options.ticket || captureBookDialog('regex-edit', name, { requireCurrentBook: false });
     const existing = original ? ruleView(original) : null;
     const fresh = original ? null : newRuleTarget(rule);
+    const operationId = newOperationId();
     const modal = dialog(rule.scriptName);
     const form = element('form', undefined, 'wbr-form');
     const fields = {};
@@ -322,7 +329,7 @@ async function editRule(name, original, options = {}) {
                 }
                 assertNewRulesAbsent(rules, [fresh]);
                 return [...rules, updated];
-            }, { ticket });
+            }, { ticket, operationId });
             modal.close();
         } catch (error) { report(error); }
         finally { save.disabled = false; }
@@ -377,6 +384,7 @@ async function moveExisting(name, options = {}) {
     const close = modal.querySelector('.wbr-toolbar button');
     const hasSelection = () => groups.some(group => group.items.some(({ input }) => input.checked));
     let movedBook = null;
+    const operations = new Map();
     const move = button('移到世界书', async () => {
         move.disabled = close.disabled = list.inert = true;
         try {
@@ -385,6 +393,9 @@ async function moveExisting(name, options = {}) {
                 const chosen = items.filter(({ input }) => input.checked);
                 if (!chosen.length) continue;
                 const ids = new Set(chosen.map(({ id }) => id));
+                // 同一逻辑迁移 = 同一个来源位置 + 同一批选中项（ID 与打开时的完整内容）。
+                const opKey = type + '\u0000' + chosen.map(({ id, snapshot }) => id + '\u0000' + snapshot).join('\u0001');
+                let operation = operations.get(opKey) || null;
                 const getSource = () => {
                     const current = getScriptsByType(type, { allowedOnly: false });
                     if (sourceKey(type) !== key || chosen.some(({ id, snapshot }) => {
@@ -394,13 +405,63 @@ async function moveExisting(name, options = {}) {
                     return current;
                 };
                 getSource();
-                const added = chosen.map(({ snapshot }) => normalizeRegex({ ...JSON.parse(snapshot), id: createRegexId() }));
-                const addedIds = new Set(added.map(item => item.id));
-                // 目标写入走共用链：锁内按最新规则块追加，保留其他页并发新增的无关规则。
-                const updated = await mutateBook(name, rules => {
-                    assertNewRulesAbsent(rules, added.map(newRuleTarget));
-                    return [...rules, ...added];
-                }, { ticket, sync: false });
+                // 同一逻辑迁移的源证据、目标 ID 与完整内容只生成一次：重试先只读核对，
+                // 已写入就不再追加，证据不足时阻止重复并保留源与选择。
+                if (!operation) {
+                    // 新 ID 尽量避开目标盘面已有的规则（读取失败时仍由锁内 assertNewRulesAbsent 兜底）。
+                    let usedIds = new Set();
+                    try {
+                        const preview = await readBookFromDiskResult(name, { syncCache: false });
+                        if (preview.status === 'ok') usedIds = new Set(readBundle(preview.data).map(item => item.id));
+                    } catch { /* 仅用于降低碰撞，不改变校验路径 */ }
+                    const added = chosen.map(({ snapshot }) => {
+                        let rule;
+                        do { rule = normalizeRegex({ ...JSON.parse(snapshot), id: createRegexId() }); }
+                        while (usedIds.has(rule.id));
+                        usedIds.add(rule.id);
+                        return rule;
+                    });
+                    operation = { id: newOperationId(), added, addedIds: new Set(added.map(item => item.id)) };
+                    operations.set(opKey, operation);
+                }
+                const { added, addedIds } = operation;
+                // 删源之前必须重新核对目标：锁内权威读确认本次新增的每条规则仍在，
+                // 且 ID 与完整内容就是本次写入的那一份（含无本地换代的外页修改/覆盖）。
+                // 无锁的快速 GET 只能作为辅助；证明不了就留源、留选择并提示。
+                let verified;
+                let updated;
+                if (operation.written) {
+                    // 上一笔目标写入已经返回，只是写后复核没读到：恢复后先只读核对，原样才继续删源；
+                    // 已被外页改过或读不到则阻止，不重新生成 ID、不追加第二份。
+                    verified = await readBookFromDiskResult(name, { syncCache: false });
+                } else {
+                    // 目标写入走共用链：锁内先按同一逻辑操作号只读核对上一笔——
+                    // 已写入且内容未变只结清、不再追加；被外页改过或证据不足则阻止并留源；
+                    // 确认未写入才进入回调，用同一组 ID 与内容追加（保留其他页并发新增的无关规则）。
+                    updated = await mutateBook(name, rules => {
+                        assertNewRulesAbsent(rules, added.map(newRuleTarget));
+                        return [...rules, ...added];
+                    }, { ticket, sync: false, operationId: operation.id });
+                    operation.written = true;
+                    verified = await readBookFromDiskResult(name, { syncCache: false });
+                }
+                if (!bookTicketCurrent(ticket)) {
+                    throw new Error('目标世界书实例或页面已变化，已保留源规则与选择；请核对后再继续');
+                }
+                if (verified.status === 'error') {
+                    throw new Error('目标世界书写入后核对失败，已保留源规则与选择；请刷新核对后再继续');
+                }
+                if (verified.status === 'missing') {
+                    throw new Error('目标世界书已不存在，已保留源规则与选择');
+                }
+                const currentRules = readBundle(verified.data);
+                const intact = added.every(rule => {
+                    const matches = currentRules.filter(item => item.id === rule.id);
+                    return matches.length === 1 && JSON.stringify(matches[0]) === JSON.stringify(rule);
+                });
+                if (!intact) {
+                    throw new Error('目标世界书本次新增的规则已被外部修改或移除，已保留源规则与选择；请核对后再继续');
+                }
                 wroteTarget = true;
                 movedBook = updated;
                 try {
@@ -412,18 +473,43 @@ async function moveExisting(name, options = {}) {
                     if (!wroteTarget || !bookTicketCurrent(ticket)) {
                         throw new Error(`迁移源保存失败，目标世界书实例或页面已变化，未执行补偿：${error.message}`);
                     }
+                    // 补偿前同样只读核对：只撤销本次确实新增且未被外页改动的同 ID 规则；
+                    // 目标已被外页改过或无法确认时保留盘面，不执行补偿。
+                    let compensationRules = null;
                     try {
-                        movedBook = await mutateBook(name, rules => rules.filter(rule => !addedIds.has(rule.id)),
-                            { ticket, sync: false });
+                        const check = await readBookFromDiskResult(name, { syncCache: false });
+                        if (check.status === 'ok') compensationRules = readBundle(check.data);
+                    } catch { /* 未确认 */ }
+                    if (!compensationRules || !bookTicketCurrent(ticket)) {
+                        throw new Error(`迁移源保存失败，且无法确认目标世界书本次新增的规则未被改动，未执行补偿：${error.message}`);
+                    }
+                    const addedById = new Map(added.map(rule => [rule.id, JSON.stringify(rule)]));
+                    const touched = compensationRules.some(rule =>
+                        addedById.has(rule.id) && addedById.get(rule.id) !== JSON.stringify(rule));
+                    if (touched) {
+                        throw new Error(`迁移源保存失败，目标世界书本次新增的规则已被外部修改，未执行补偿：${error.message}`);
+                    }
+                    // 补偿的取消只在锁内、对当时盘面逐条比对：只删仍是本次原样新增的规则，
+                    // 外页在核对与补偿之间改过的同 ID 规则保留。
+                    const beforeCompensation = added.map(rule => JSON.stringify(rule));
+                    try {
+                        movedBook = await mutateBook(name, rules => rules.filter(rule => {
+                            const at = added.findIndex(item => item.id === rule.id);
+                            return !(at >= 0 && JSON.stringify(rule) === beforeCompensation[at]);
+                        }),
+                            { ticket, sync: false, operationId: operation.id + '-compensation' });
                     } catch (compensationError) {
                         throw new Error(`迁移源保存失败，且目标世界书补偿未完成：${compensationError.message}`);
                     }
+                    // 补偿成功：目标已恢复原样，源仍在；同一操作下次重试应重新写入同一组 ID。
+                    operation.written = false;
                     throw error;
                 }
                 for (const { input } of chosen) {
                     input.checked = false;
                     input.disabled = true;
                 }
+                operations.delete(opKey);
             }
             if (movedBook) await synchronize().catch(report);
             modal.close();
@@ -585,16 +671,31 @@ export async function mountRegexManager(host, name, keepHeader = false, options 
         });
     }
     const file = element('input'); file.type = 'file'; file.accept = '.json'; file.multiple = true; file.hidden = true;
+    let importOperation = null;
     file.onchange = async () => {
         try {
-            const rules = [];
-            for (const input of file.files) rules.push(...parseRegexImport(JSON.parse(await input.text())).map(rule => ({ ...rule, id: createRegexId() })));
-            if (!rules.length) return;
-            const targets = rules.map(newRuleTarget);
-            const updated = await mutateBook(name, items => {
-                assertNewRulesAbsent(items, targets);
-                return [...items, ...rules];
-            }, { ticket });
+            const parsed = [];
+            for (const input of file.files) parsed.push(...parseRegexImport(JSON.parse(await input.text())));
+            if (!parsed.length) return;
+            // 签名不含每次解析都会重新生成的临时 id：同一批文件内容的重试才沿用同一组目标 ID。
+            const signature = JSON.stringify(parsed.map(({ id: _generated, ...rest }) => rest));
+            if (!importOperation || importOperation.signature !== signature) {
+                const rules = parsed.map(rule => ({ ...rule, id: createRegexId() }));
+                importOperation = { id: newOperationId(), rules, targets: rules.map(newRuleTarget), signature };
+            }
+            const { rules, targets } = importOperation;
+            let updated;
+            try {
+                updated = await mutateBook(name, items => {
+                    assertNewRulesAbsent(items, targets);
+                    return [...items, ...rules];
+                }, { ticket, operationId: importOperation.id });
+            } catch (error) {
+                // 明确失败或未确认都保留同一批规则 ID 与内容供只读核对；成功后才换下一批。
+                if (error?.code === 'stale-ticket' || error?.code === 'flush' || error?.code === 'dirty') importOperation = null;
+                throw error;
+            }
+            importOperation = null;
             displayedBook = updated;
             render();
         } catch (error) { report(error); }
@@ -621,12 +722,27 @@ export async function bindGeneratedRegexes(name, inputs) {
     if (!Array.isArray(inputs) || !inputs.length) throw new Error('没有可绑定的正则');
     const ticket = captureBookDialog('regex-bind', name, { requireCurrentBook: false });
     if (!(await API.getAllBookNames()).includes(name)) throw new Error('目标世界书已删除，请重新选择');
-    const copies = inputs.map(item => normalizeRegex({ ...item, id: createRegexId() }));
-    await mutateBook(name, rules => {
-        assertNewRulesAbsent(rules, copies.map(newRuleTarget));
-        return [...rules, ...copies];
-    }, { ticket });
-    return { book: name, count: copies.length };
+    // 同一目标、同一批输入的重试沿用同一组新 ID 与同一逻辑操作号：
+    // 首次已写入但回读失败时，再次绑定只读核对并结清，不生成第二份。
+    const signature = JSON.stringify(inputs.map(item => normalizeRegex({ ...item, id: 'sig' })));
+    const key = name + '\n' + signature;
+    let pending = pendingBinds.get(key);
+    if (!pending) {
+        const copies = inputs.map(item => normalizeRegex({ ...item, id: createRegexId() }));
+        pending = { id: newOperationId(), copies, targets: copies.map(newRuleTarget) };
+        pendingBinds.set(key, pending);
+    }
+    try {
+        await mutateBook(name, rules => {
+            assertNewRulesAbsent(rules, pending.targets);
+            return [...rules, ...pending.copies];
+        }, { ticket, operationId: pending.id });
+    } catch (error) {
+        if (error?.code === 'stale-ticket' || error?.code === 'flush' || error?.code === 'dirty') pendingBinds.delete(key);
+        throw error;
+    }
+    pendingBinds.delete(key);
+    return { book: name, count: pending.copies.length };
 }
 
 export async function initWorldbookRegex() {

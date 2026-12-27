@@ -44,6 +44,14 @@ function bumpIncarnation(book) {
 
 // 未确认的结构/书级操作：同一本书只留一条，后续操作先只读核对，不自动重放。
 const unconfirmedStructure = new Map();
+// 扩展保存（快照/随机组/配套正则）按逻辑操作号记住未确认的后置条件：
+// 同一操作重试时先只读核对，已生效只结清不再追加，证据不足阻止重复。
+const recentExtensionOperations = new Map();
+function forgetExtensionOperations(book) {
+    for (const [operationId, entry] of recentExtensionOperations) {
+        if (entry.book === book) recentExtensionOperations.delete(operationId);
+    }
+}
 // 导入结果未知时保留的预留：只由导入自己的核对/结清路径释放，不误放别的书级操作持有的预留
 const importReservations = new Set();
 function releaseImportReservation(book) {
@@ -637,25 +645,8 @@ export const Actions = {
                 throw stale('世界书会话已更换，请重新打开');
             }
         }
-        const afterWait = sessions.get(book);
-        if (afterWait) {
-            if (afterWait.state === 'unverified') {
-                throw extensionWriteError('上一笔保存结果未确认，请刷新核对后再操作', 'unverified');
-            }
-            if (afterWait.state === 'failed' || afterWait.state === 'orphan'
-                || afterWait.intentCount() > 0 || afterWait.batch) {
-                throw extensionWriteError('条目尚未保存，操作已取消', 'dirty');
-            }
-        }
-        const read = await readBookFromDiskResult(book, { syncCache: false });
-        if (!bookTicketIsCurrent(ticket)) throw stale('世界书或页面已变化，请重新打开');
-        if (read.status === 'missing') {
-            this.markBookDeleted(book);
-            throw extensionWriteError('世界书不存在', 'missing');
-        }
-        if (read.status === 'error') {
-            throw extensionWriteError(`无法读取世界书：${read.error || '读取失败'}`, 'read');
-        }
+        // 会话与读序号必须在请求发出前建立（包括首次尚无会话）：等待期间若有更晚的读、
+        // 确认写或换代，这份迟到的回包（包括 missing）不得发布缓存、清书或授权旧弹窗。
         const session = sessions.get(book) || this.sessionFor(book);
         if (session.incarnation !== ticket.incarnation) throw stale('世界书已更换，请重新打开');
         if (session.state === 'unverified') {
@@ -666,6 +657,18 @@ export const Actions = {
             throw extensionWriteError('条目尚未保存，操作已取消', 'dirty');
         }
         const token = session.beginRead();
+        const read = await readBookFromDiskResult(book, { syncCache: false });
+        const stillCurrent = sessions.get(book) === session && session.incarnation === ticket.incarnation;
+        if (!bookTicketIsCurrent(ticket) || !stillCurrent || !session.acceptRead(token)) {
+            throw stale('世界书或页面已变化，请重新打开');
+        }
+        if (read.status === 'missing') {
+            this.markBookDeleted(book);
+            throw extensionWriteError('世界书不存在', 'missing');
+        }
+        if (read.status === 'error') {
+            throw extensionWriteError(`无法读取世界书：${read.error || '读取失败'}`, 'read');
+        }
         if (!session.observe(read.data, token)) throw stale('世界书或页面已变化，请重新打开');
         if (!bookTicketIsCurrent(ticket) && (ticket.sessionId ?? ticket.instanceId) != null) {
             throw stale('世界书会话已更换，请重新打开');
@@ -734,6 +737,7 @@ export const Actions = {
         }
         // 一次实际保存分配一个写操作号：同一弹窗里的多次修改各自通知、各自核对，不共用去重键。
         const writeId = ++structureOpSeq;
+        const operationId = typeof options.operationId === 'string' && options.operationId ? options.operationId : null;
         let outcome;
         try {
             outcome = await withWorldbookWriteLock(async () => {
@@ -743,6 +747,9 @@ export const Actions = {
                 if (!pendingCheck.ok) {
                     throw extensionWriteError('上一次操作结果仍未确认，请刷新核对后再继续', 'unconfirmed');
                 }
+                // 读之前先取会话读令牌：迟到回包被更晚的读/确认写取代时，锁外不得覆盖更新的观测与缓存。
+                const headSession = sessions.get(name) || null;
+                const headToken = headSession ? headSession.beginRead() : null;
                 const read = await readBookFromDiskResult(name, { syncCache: false });
                 assertTicket('世界书或页面已变化，操作已取消');
                 if (read.status === 'missing') return { status: 'missing' };
@@ -751,14 +758,32 @@ export const Actions = {
                 }
                 const disk = read.data;
                 assertSessionReady();
+                if (operationId) {
+                    // 同一逻辑操作（例如同一次正则迁移/导入）此前的尝试若已记下后置条件：
+                    // 以这次锁内权威读只读判定；已生效只结清返回，绝不把重试当成新的追加。
+                    const prior = recentExtensionOperations.get(operationId);
+                    if (prior && prior.book === name && prior.incarnation === ticket.incarnation) {
+                        const verdict = checkStructurePostcondition(prior.pending, disk);
+                        if (verdict === 'applied') {
+                            recentExtensionOperations.delete(operationId);
+                            return { status: 'already-applied', disk, session: headSession, readToken: headToken };
+                        }
+                        if (verdict !== 'not-applied') {
+                            throw extensionWriteError('上一次操作结果仍未确认，请刷新核对后再继续', 'unconfirmed');
+                        }
+                        recentExtensionOperations.delete(operationId);
+                    } else if (prior) {
+                        recentExtensionOperations.delete(operationId);
+                    }
+                }
                 const next = update(disk, { ticket, opId: ticket.opId });
                 if (!next || typeof next !== 'object' || Array.isArray(next) || typeof next.then === 'function') {
                     throw new Error('世界书更新结果无效');
                 }
                 if (stableStringify(next) === stableStringify(disk)) {
-                    return { status: 'none', disk, next: disk };
+                    return { status: 'none', disk, next: disk, session: headSession, readToken: headToken };
                 }
-                const pending = createBookUpdatePostcondition(disk, next);
+                const pending = createBookUpdatePostcondition(disk, next, { dependencies: options.dependencies });
                 // 紧贴 POST 前再只读一次：GET 返回后、计划期间外页是否已改动整书盘面。
                 const recheck = await readBookFromDiskResult(name, { syncCache: false });
                 assertTicket('世界书或页面已变化，操作已取消');
@@ -773,14 +798,17 @@ export const Actions = {
                 const posted = await postBook(name, next);
                 if (posted.status === 'sent') {
                     let back = null;
+                    const writeSession = sessions.get(name) || null;
+                    const backToken = writeSession ? writeSession.beginRead() : null;
                     try { back = await readBookFromDiskResult(name, { syncCache: false }); } catch { /* 未确认 */ }
                     if (back?.status === 'ok' && checkStructurePostcondition(pending, back.data) === 'applied') {
-                        return { status: 'written', disk: back.data, next };
+                        return { status: 'written', disk: back.data, next, session: writeSession, readToken: backToken };
                     }
                     unconfirmedStructure.set(name, {
-                        opId: writeId, kind: 'book-update', pending,
+                        opId: writeId, operationId, kind: 'book-update', pending,
                         baselineStable: stableStringify(disk),
                     });
+                    if (operationId) recentExtensionOperations.set(operationId, { book: name, incarnation: ticket.incarnation, pending });
                     return { status: 'posted-unverified' };
                 }
                 if (posted.status === 'failed') {
@@ -791,14 +819,17 @@ export const Actions = {
                 }
                 // 超时/断线：可能已落盘，只读核对；绝不自动重发。
                 let back = null;
+                const writeSession = sessions.get(name) || null;
+                const backToken = writeSession ? writeSession.beginRead() : null;
                 try { back = await readBookFromDiskResult(name, { syncCache: false }); } catch { /* 未确认 */ }
                 if (back?.status === 'ok' && checkStructurePostcondition(pending, back.data) === 'applied') {
-                    return { status: 'written', disk: back.data, next };
+                    return { status: 'written', disk: back.data, next, session: writeSession, readToken: backToken };
                 }
                 unconfirmedStructure.set(name, {
-                    opId: writeId, kind: 'book-update', pending,
+                    opId: writeId, operationId, kind: 'book-update', pending,
                     baselineStable: stableStringify(disk),
                 });
+                if (operationId) recentExtensionOperations.set(operationId, { book: name, incarnation: ticket.incarnation, pending });
                 return { status: 'unconfirmed' };
             });
         } catch (error) {
@@ -815,19 +846,36 @@ export const Actions = {
         if (!bookInstanceIsCurrent(ticket)) {
             throw extensionWriteError('这本书已被替换，操作结果未应用到当前世界书', 'replaced');
         }
-        // 锁外发布：只把已验证的快照交给同一个书实例；通知按 opId 只发一次。
+        // 锁外发布：只把已验证且未被更晚读取代的快照交给同一个书实例；通知按 opId 只发一次。
+        // 若回读请求发出后已有更新的读被接纳，或会话换代，则保留会话已接纳的更新值，不倒灌旧回包。
         let session = sessions.get(name);
-        if (!session) session = this.sessionFor(name);
         let latest = outcome.disk;
-        if (session && session.incarnation === ticket.incarnation && session.state !== 'orphan') {
+        let publish = true;
+        const outcomeSession = outcome.session || null;
+        const outcomeToken = outcome.readToken || null;
+        if (!session) {
+            session = this.sessionFor(name);
             const token = session.beginRead();
             if (session.observe(outcome.disk, token)) latest = session.lastAcceptedData() || latest;
+            else publish = false;
+        } else if (session.incarnation === ticket.incarnation && session.state !== 'orphan') {
+            const sameSession = outcomeSession === session && !!outcomeToken;
+            if (sameSession && session.acceptRead(outcomeToken, { strict: true }) && session.observe(outcome.disk, outcomeToken)) {
+                latest = session.lastAcceptedData() || latest;
+            } else {
+                // 已被更晚的读/确认写取代，或回读时还没有会话、之后由别的入口建立：
+                // 有更新的已接纳快照就用它；否则不发布这份回包（等更晚的读自己发布），绝不拿旧回包回填。
+                const newer = sameSession ? session.acceptedSince(outcomeToken) : session.lastAcceptedData();
+                if (newer) latest = newer;
+                else publish = false;
+            }
         }
-        acceptBookSnapshot(name, latest);
+        if (publish) acceptBookSnapshot(name, latest);
         if (outcome.status === 'written') {
             const current = sessions.get(name);
+            const notifyData = current?.lastAcceptedData?.() || latest;
             try {
-                await notifyBookUpdated(name, latest, {
+                await notifyBookUpdated(name, notifyData, {
                     incarnation: incarnationOf(name),
                     instanceId: current?.instanceId ?? 0,
                     batchId: 'extension-' + writeId,
@@ -1211,6 +1259,7 @@ export const Actions = {
         bumpIncarnation(book);
         deletedBooks.add(book);
         unconfirmedStructure.delete(book);
+        forgetExtensionOperations(book);
         pendingDeletes.delete(book);
         if (!keepPendingRename) pendingRenames.delete(book);
         pendingCreates.delete(book);
@@ -1244,6 +1293,7 @@ export const Actions = {
         if (bump) bumpIncarnation(book);
         EntryWrites.invalidateBook(book);
         unconfirmedStructure.delete(book);
+        forgetExtensionOperations(book);
         pendingDeletes.delete(book);
         pendingRenames.delete(book);
         pendingCreates.delete(book);
@@ -2245,10 +2295,13 @@ export const Actions = {
                 }
                 const posted = await postBook(book, next);
                 if (posted.status === 'sent') {
+                    // 回读令牌在请求发出前取：若等待期间有更晚的读/确认写被接纳，这份旧回包只能当历史。
+                    const readSession = sessions.get(book) || null;
+                    const readToken = readSession ? readSession.beginRead() : null;
                     const back = await readBookFromDiskResult(book, { syncCache: false });
                     if (back.status === 'ok' && (stableStringify(back.data) === stableStringify(next)
                         || checkStructurePostcondition(plan.pending, back.data) === 'applied')) {
-                        return { status: 'written', plan, disk: back.data, conflicts, receipts: plan.receipts || [], changedUids: plan.changedUids || [], book };
+                        return { status: 'written', plan, disk: back.data, conflicts, receipts: plan.receipts || [], changedUids: plan.changedUids || [], book, readSession, readToken };
                     }
                     unconfirmedStructure.set(book, { opId: ticket.opId, kind: ticket.kind, pending: plan.pending, baselineStable: plan.baselineStable || null });
                     return { status: 'posted-unverified', plan, disk: back.status === 'ok' ? back.data : null, conflicts, receipts: plan.receipts || [], book };
@@ -2256,9 +2309,11 @@ export const Actions = {
                 if (posted.status === 'failed') return { ...empty, status: 'failed', stage: 'post', httpStatus: posted.httpStatus, book };
                 if (posted.status === 'not-sent') return { ...empty, status: 'failed', stage: 'not-sent', book };
                 // unknown：只读核对，不重放
+                const readSession = sessions.get(book) || null;
+                const readToken = readSession ? readSession.beginRead() : null;
                 const back = await readBookFromDiskResult(book, { syncCache: false });
                 if (back.status === 'ok' && checkStructurePostcondition(plan.pending, back.data) === 'applied') {
-                    return { status: 'written', plan, disk: back.data, conflicts, receipts: plan.receipts || [], changedUids: plan.changedUids || [], book };
+                    return { status: 'written', plan, disk: back.data, conflicts, receipts: plan.receipts || [], changedUids: plan.changedUids || [], book, readSession, readToken };
                 }
                 unconfirmedStructure.set(book, { opId: ticket.opId, kind: ticket.kind, pending: plan.pending, baselineStable: plan.baselineStable || null });
                 return { status: 'unconfirmed', plan, disk: back.status === 'ok' ? back.data : null, conflicts, receipts: plan.receipts || [], book };
@@ -2273,23 +2328,33 @@ export const Actions = {
         if (outcome.status === 'written') {
             if (outcome.conflicts?.length) this.recordStructureConflicts(book, ticket.incarnation, outcome.conflicts, outcome.disk);
             const session = sessions.get(book);
-            acceptBookSnapshot(book, outcome.disk);
+            let latest = outcome.disk;
             if (session && !this.isStaleSession(session) && session.incarnation === ticket.incarnation) {
-                if (EntryWrites.stillOwned(ticket.token) && STATE.currentBookName === book) {
-                    await this.loadBook(book);
+                if (outcome.readSession === session && outcome.readToken
+                    && session.acceptRead(outcome.readToken, { strict: true })) {
+                    acceptBookSnapshot(book, outcome.disk);
+                    if (EntryWrites.stillOwned(ticket.token) && STATE.currentBookName === book) {
+                        await this.loadBook(book);
+                    } else {
+                        session.observe(outcome.disk, outcome.readToken);
+                    }
                 } else {
-                    session.observe(outcome.disk, session.beginRead());
+                    // 回读已被更晚的读/确认写取代：不把旧快照灌回观测与宿主缓存，沿用会话已接纳的更新值。
+                    latest = session.lastAcceptedData() || outcome.disk;
+                    if (latest !== outcome.disk) acceptBookSnapshot(book, latest);
                 }
+            } else {
+                acceptBookSnapshot(book, outcome.disk);
             }
             const changed = (outcome.changedUids || []).length;
             const conflicts = outcome.conflicts || [];
             const status = conflicts.length ? (changed ? 'partial' : 'conflict') : (changed ? 'ok' : 'none');
             // 兼容通知：锁外发一次，按结构 opId 去重；负载用最新已接受快照
             const currentSession = sessions.get(book);
-            const latest = currentSession?.lastAcceptedData?.() || outcome.disk;
-            if (changed && latest) {
+            const notifyData = currentSession?.lastAcceptedData?.() || latest;
+            if (changed && notifyData) {
                 try {
-                    await notifyBookUpdated(book, latest, {
+                    await notifyBookUpdated(book, notifyData, {
                         incarnation: incarnationOf(book),
                         instanceId: currentSession?.instanceId ?? 0,
                         batchId: 'structure-' + ticket.opId,

@@ -98,8 +98,12 @@ export function storeSnapshot(book, name, states, members) {
     return { ...book, extensions: { ...book.extensions, [SNAPSHOT_KEY]: [...existing, saved] } };
 }
 
-export function captureSnapshotState(entry, disabled) {
-    return { fingerprint: entryFingerprint(entry), disabled };
+export function captureSnapshotState(entry, disabled, draftFor = null) {
+    return {
+        fingerprint: entryFingerprint(entry),
+        disabled,
+        ...(draftFor ? { draftFor } : {}),
+    };
 }
 
 /** 打开快照弹窗时冻结的逐条目标证据；只存内存，不写书、不进历史快照格式。 */
@@ -133,6 +137,14 @@ export function validateSnapshotDraft(currentBook, states, members, targets) {
         const state = draft.get(uid) ?? draft.get(String(uid));
         if (!current || !state || state.fingerprint !== entryFingerprint(current.raw)) {
             throw new Error('快照目标所依赖的状态已变化，请重新打开');
+        }
+        // 每笔草稿绑定它生成时看到的那条对象：一次只保存所选成员的分组不会替未选成员
+        // 重新签发草稿；未选成员在期间被同 UID 的另一个对象替换后，切回全快照再存必须拒绝。
+        if (state.draftFor) {
+            const draftRelation = judgeTarget(state.draftFor, index);
+            if (draftRelation !== 'same' && draftRelation !== 'compatible') {
+                throw new Error('快照草稿对应的条目已变化，请重新打开');
+            }
         }
     }
     return true;

@@ -2,6 +2,7 @@ import { getContext } from '../../../extensions.js';
 import { applyEntryGroup, captureSnapshotState, captureSnapshotTargets, getBookControl, readSnapshots, snapshotEntryDisabled, storeSnapshot, validateSnapshotDraft, writeBookControl } from './worldbook-chat.js';
 import { updateBook } from './worldbook-regex.js';
 import { captureBookDialog, prepareBookForEdit, bookTicketCurrent } from './worldbook-shared-write.js';
+import { captureTarget, indexBook } from './worldbook-identity.js';
 
 export async function openWorldbookSnapshots(bookName, options = {}) {
     if (document.querySelector('.wb-snapshot-dialog[open]')) return;
@@ -56,8 +57,13 @@ export async function openWorldbookSnapshots(bookName, options = {}) {
         draft.clear();
         members.clear();
         const { groupStates } = getBookControl(chatMetadata, bookName);
+        // 草稿与它生成时看到的那条对象绑定（身份证据取自打开基准/本次确认后的盘面），
+        // 之后别的保存只更新 targets，不替没被选中的条目重新签发草稿。
+        const currentIndex = indexBook(book);
         for (const entry of Object.values(book.entries ?? {})) {
-            draft.set(entry.uid, captureSnapshotState(entry, snapshotEntryDisabled(snapshot, entry, groupStates)));
+            const uid = entry.uid;
+            const draftFor = captureTarget(currentIndex, uid);
+            draft.set(uid, captureSnapshotState(entry, snapshotEntryDisabled(snapshot, entry, groupStates), draftFor));
         }
     }
     function renderPicker() {
@@ -106,7 +112,9 @@ export async function openWorldbookSnapshots(bookName, options = {}) {
             input.type = 'checkbox';
             input.checked = !draft.get(entry.uid)?.disabled;
             input.onchange = () => {
-                draft.set(entry.uid, captureSnapshotState(entry, !input.checked));
+                const previous = draft.get(entry.uid);
+                const draftFor = previous?.draftFor || captureTarget(indexBook(book), entry.uid);
+                draft.set(entry.uid, captureSnapshotState(entry, !input.checked, draftFor));
                 status.textContent = '已调整草稿';
             };
             toggle.append(input, document.createTextNode(title));
@@ -161,6 +169,20 @@ export async function openWorldbookSnapshots(bookName, options = {}) {
             // 只有核对成功后，弹窗自己的 book 才换成已确认盘面。
             book = updated;
             targets = captureSnapshotTargets(book);
+            // 保存后新出现在盘面的条目（打开时不存在）从未签发过草稿：按刚确认的盘面补一笔并绑定该对象，
+            // 已签发的旧草稿（尤其未被选中的）一律不重签、不覆盖。
+            if (selection) {
+                // 全快照保存随后由 resetDraft 按确认盘面重建，这里只补分组保存后新出现的条目。
+                const appliedNow = readSnapshots(book).find(snapshot => snapshot.id === getAppliedId());
+                const { groupStates } = getBookControl(chatMetadata, bookName);
+                const confirmedIndex = indexBook(book);
+                for (const [uid, target] of targets) {
+                    if (draft.has(uid) || !target.present) continue;
+                    const raw = confirmedIndex.entries.get(uid)?.raw;
+                    if (!raw) continue;
+                    draft.set(uid, captureSnapshotState(raw, snapshotEntryDisabled(appliedNow, raw, groupStates), target));
+                }
+            }
             renderPicker();
             if (!selection) resetDraft(readSnapshots(book).find(snapshot => snapshot.name === name));
             renderEntries();

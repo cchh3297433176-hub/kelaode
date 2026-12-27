@@ -543,10 +543,17 @@ export function openRandomGroups(bookName, book, bindSearch, onSaved, getMetadat
             for (const uid of new Set([...chosen, ...previous])) {
                 frozen.targets.set(uid, openTargets.get(uid) || null);
             }
+            // 本次操作实际依赖的身份证据（初始成员 ∪ 所选）随写后核对一起冻结：
+            // 只改组设置时没有 changed 条目，也要在回读和后续未确认核对中验证它们仍是同一批对象。
+            const dependencies = [];
+            for (const uid of new Set([...frozen.previousMembers, ...frozen.selected])) {
+                const saved = openTargets.get(uid);
+                if (saved) dependencies.push({ uid, evidence: saved.evidence, dependency: saved.dependency });
+            }
             await updateBook(bookName, book => applyRandomGroup(
                 book, group, frozen.selected, frozen.previousMembers, frozen.count, frozen.previousCount,
                 frozen.options, frozen.previousOptions, frozen,
-            ), { ticket: dialogTicket });
+            ), { ticket: dialogTicket, dependencies });
         } catch (error) {
             saving = false;
             close.disabled = select.disabled = search.disabled = list.inert = false;

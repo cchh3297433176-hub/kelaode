@@ -77,6 +77,9 @@ async function runtime() {
         './worldbook-io.js': {
             writeBookChecked: async (name, data) => { state.books[name] = structuredClone(data); return true; },
             readBookFromDisk: async name => (state.books[name] ? structuredClone(state.books[name]) : null),
+            readBookFromDiskResult: async name => (state.books[name]
+                ? { status: 'ok', data: structuredClone(state.books[name]), error: null }
+                : { status: 'missing', data: null, error: null }),
         },
     };
     const modules = new Map();

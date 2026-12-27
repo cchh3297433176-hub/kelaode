@@ -365,7 +365,7 @@ function sameStoredRecord(aPresent, aValue, bPresent, bValue) {
  * 扩展更新（快照/随机组/配套正则）的后置条件：只比较本次真正改动的顶层字段与条目字段。
  * 外页随后新增无关条目或修改无关字段，不得把已确认落盘的本笔操作拖成永远未确认。
  */
-export function createBookUpdatePostcondition(baseline, next) {
+export function createBookUpdatePostcondition(baseline, next, options = {}) {
     const before = baseline && typeof baseline === 'object' ? baseline : {};
     const after = next && typeof next === 'object' ? next : {};
     const top = [];
@@ -404,9 +404,46 @@ export function createBookUpdatePostcondition(baseline, next) {
             fields[field] = { fromPresent: from.present, from: cloneValue(from.value),
                 toPresent: to.present, to: cloneValue(to.value) };
         }
-        if (Object.keys(fields).length) entries.push({ uid, kind: 'changed', fields });
+        if (Object.keys(fields).length) {
+            const fromTarget = captureTarget(beforeIndex, uid);
+            const toTarget = captureTarget(afterIndex, uid);
+            entries.push({
+                uid,
+                kind: 'changed',
+                fromTag: fromTarget.tag || '',
+                toTag: toTarget.tag || '',
+                fromKey: fromTarget.key != null ? String(fromTarget.key) : null,
+                toKey: toTarget.key != null ? String(toTarget.key) : null,
+                fromAmbiguous: !!fromTarget.ambiguous,
+                toAmbiguous: !!toTarget.ambiguous,
+                fromSnapshot: fromTarget.snapshot,
+                ...(toTarget.tag ? {} : { toSnapshot: toTarget.snapshot }),
+                fields,
+            });
+        }
     }
-    return { kind: 'book-update', expected: { top, entries } };
+    // 只改顶层设置（例如随机组只改标签/轮换）时没有 changed 条目，但本次操作仍依赖
+    // 这些组内条目的身份：写后回读与后续未确认核对都要确认它们仍是写前那批对象。
+    const identity = [];
+    const seenDependencies = new Set();
+    for (const dependency of options.dependencies || []) {
+        const uid = Number(dependency && typeof dependency === 'object' ? dependency.uid : dependency);
+        if (!Number.isFinite(uid) || seenDependencies.has(uid)) continue;
+        seenDependencies.add(uid);
+        const toTarget = captureTarget(afterIndex, uid);
+        if (!toTarget.present) {
+            identity.push({ uid, missing: true });
+            continue;
+        }
+        identity.push({
+            uid,
+            tag: toTarget.tag || '',
+            key: toTarget.key != null ? String(toTarget.key) : null,
+            ambiguous: !!toTarget.ambiguous,
+            ...(toTarget.tag ? {} : { snapshot: toTarget.snapshot }),
+        });
+    }
+    return { kind: 'book-update', expected: { top, entries, identity } };
 }
 
 /** 结构操作结果未知时，用后续权威读只读核对操作后置条件。 */
@@ -489,6 +526,18 @@ export function checkStructurePostcondition(pending, data) {
         case 'book-update': {
             if (!data) return 'blocked';
             const index = indexBook(data);
+            const identityMatches = (item) => {
+                if (item.missing) return false;
+                const current = captureTarget(index, item.uid);
+                if (!current.present || current.ambiguous) return false;
+                if ((item.tag || '') !== (current.tag || '')) return false;
+                if (item.key != null && String(current.key) !== String(item.key)) return false;
+                if (!item.tag && item.snapshot != null && current.snapshot !== item.snapshot) return false;
+                return true;
+            };
+            for (const item of pending.expected?.identity || []) {
+                if (!identityMatches(item)) return 'blocked';
+            }
             let applied = 0;
             let unchanged = 0;
             let total = 0;
@@ -523,6 +572,12 @@ export function checkStructurePostcondition(pending, data) {
                 } else if (item.kind === 'changed') {
                     const current = captureTarget(index, item.uid);
                     if (!current.present || current.ambiguous) return 'blocked';
+                    const identityOf = (tag, key, ambiguous, snapshot) => !ambiguous
+                        && (tag === undefined || (current.tag || '') === (tag || ''))
+                        && (key == null || String(current.key) === String(key))
+                        && (tag || snapshot == null || current.snapshot === snapshot);
+                    const atTo = identityOf(item.toTag, item.toKey, item.toAmbiguous, item.toSnapshot);
+                    const atFrom = identityOf(item.fromTag, item.fromKey, item.fromAmbiguous, item.fromSnapshot);
                     const target = index.entries.get(Number(item.uid));
                     let allTo = true;
                     let allFrom = true;
@@ -534,8 +589,9 @@ export function checkStructurePostcondition(pending, data) {
                             pair.fromPresent, pair.from)) allFrom = false;
                     }
                     total += 1;
-                    if (allTo) applied += 1;
-                    else if (allFrom) unchanged += 1;
+                    // 身份与字段都要落在同一边：写到一半或换了标/内容，都算证据不足。
+                    if (allTo && atTo) applied += 1;
+                    else if (allFrom && atFrom) unchanged += 1;
                     else return 'blocked';
                 }
             }
