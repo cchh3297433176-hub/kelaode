@@ -1,15 +1,21 @@
 import { getContext } from '../../../extensions.js';
-import { applyEntryGroup, captureSnapshotState, getBookControl, readSnapshots, snapshotEntryDisabled, storeSnapshot, writeBookControl } from './worldbook-chat.js';
+import { applyEntryGroup, captureSnapshotState, captureSnapshotTargets, getBookControl, readSnapshots, snapshotEntryDisabled, storeSnapshot, validateSnapshotDraft, writeBookControl } from './worldbook-chat.js';
 import { updateBook } from './worldbook-regex.js';
+import { captureBookDialog, prepareBookForEdit, bookTicketCurrent } from './worldbook-shared-write.js';
 
-export async function openWorldbookSnapshots(bookName) {
+export async function openWorldbookSnapshots(bookName, options = {}) {
+    if (document.querySelector('.wb-snapshot-dialog[open]')) return;
+    const ticket = options.ticket || captureBookDialog('snapshot-dialog', bookName, {
+        requireCurrentBook: options.requireCurrentBook === true,
+    });
+    let book = await prepareBookForEdit(ticket);
+    if (!book) throw new Error('世界书不存在');
+    if (!bookTicketCurrent(ticket)) throw new Error('世界书或页面已变化，请重新打开');
     if (document.querySelector('.wb-snapshot-dialog[open]')) return;
     const context = getContext();
-    const chatId = context.chatId;
-    let book = await context.loadWorldInfo(bookName);
-    if (!book) throw new Error('世界书不存在');
-    if (getContext().chatId !== chatId) throw new Error('聊天已切换，请重新打开');
-    if (document.querySelector('.wb-snapshot-dialog[open]')) return;
+    const chatId = ticket.chatId;
+    const chatMetadata = ticket.chatMetadata;
+    let targets = captureSnapshotTargets(book);
 
     const dialog = document.createElement('dialog');
     dialog.className = 'wbr-dialog wbr-picker wb-feature-dialog wb-snapshot-dialog';
@@ -44,12 +50,12 @@ export async function openWorldbookSnapshots(bookName) {
 
     find('book').textContent = bookName;
     function getAppliedId() {
-        return getBookControl(getContext().chatMetadata, bookName).snapshot ?? '';
+        return getBookControl(chatMetadata, bookName).snapshot ?? '';
     }
     function resetDraft(snapshot) {
         draft.clear();
         members.clear();
-        const { groupStates } = getBookControl(getContext().chatMetadata, bookName);
+        const { groupStates } = getBookControl(chatMetadata, bookName);
         for (const entry of Object.values(book.entries ?? {})) {
             draft.set(entry.uid, captureSnapshotState(entry, snapshotEntryDisabled(snapshot, entry, groupStates)));
         }
@@ -67,6 +73,7 @@ export async function openWorldbookSnapshots(bookName) {
             button.onclick = () => {
                 if (busy) return;
                 try {
+                    if (!bookTicketCurrent(ticket)) throw new Error('聊天或世界书已变化，请重新打开');
                     if (snapshot?.kind === 'group') {
                         applyEntryGroup(getContext(), chatId, bookName, book, snapshot);
                     } else {
@@ -121,7 +128,7 @@ export async function openWorldbookSnapshots(bookName) {
     }
     function renderStatus() {
         const current = readSnapshots(book).find(snapshot => snapshot.id === getAppliedId());
-        const hasGroup = Object.keys(getBookControl(getContext().chatMetadata, bookName).groupStates ?? {}).length;
+        const hasGroup = Object.keys(getBookControl(chatMetadata, bookName).groupStates ?? {}).length;
         status.textContent = hasGroup ? '当前聊天 · 已应用条目分组' : !chatId ? '打开聊天后可应用快照' : current ? `当前聊天 · ${current.name}` : '当前聊天 · 原书条目设置';
     }
 
@@ -140,15 +147,20 @@ export async function openWorldbookSnapshots(bookName) {
             nameInput.focus();
             return;
         }
-        const selection = groupMode.checked ? new Set(members) : undefined;
+        // 点击时冻结分组开关、所选成员与草稿；排队写入期间不再读实时控件或 Set。
+        const groupModeAtSave = groupMode.checked;
+        const selection = groupModeAtSave ? new Set(members) : undefined;
+        const states = new Map([...draft].map(([uid, state]) => [uid, { ...state }]));
         busy = true;
         save.disabled = close.disabled = groupMode.disabled = search.disabled = nameInput.disabled = picker.inert = entryList.inert = true;
         try {
-            const states = new Map(draft);
-            await updateBook(bookName, current => {
-                book = storeSnapshot(current, name, states, selection);
-                return book;
-            });
+            const updated = await updateBook(bookName, current => {
+                validateSnapshotDraft(current, states, selection, targets);
+                return storeSnapshot(current, name, states, selection);
+            }, { ticket });
+            // 只有核对成功后，弹窗自己的 book 才换成已确认盘面。
+            book = updated;
+            targets = captureSnapshotTargets(book);
             renderPicker();
             if (!selection) resetDraft(readSnapshots(book).find(snapshot => snapshot.name === name));
             renderEntries();

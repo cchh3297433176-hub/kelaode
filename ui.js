@@ -13,6 +13,7 @@ import { wbIcon, resolveKelaodeTheme } from './worldbook-theme.js';
 import { TokenStats, TOKEN_PENDING_TEXT, TOKEN_ERROR_TEXT } from './worldbook-tokens.js';
 import { EntryWrites } from './worldbook-write-guard.js';
 import { contentPopupPatch, keyText } from './worldbook-popup.js';
+import { bookTicketCurrent, captureBookDialog, prepareBookForEdit } from './worldbook-shared-write.js';
 
 export const UI = {
     // 防抖辅助函数
@@ -97,6 +98,39 @@ export const UI = {
             window.removeEventListener('resize', resizeHandler);
             originalRemove();
         };
+    },
+
+    // 编辑页面板的直接入口：票据在等待前捕获，只等当前书的待写，再以权威读建立弹窗基准。
+    async openSnapshotsFromToolbar(button, panel) {
+        const name = STATE.currentBookName;
+        if (!name) return toastr.warning('请先选择一本世界书');
+        button.disabled = true;
+        try {
+            if (!panel?.isConnected) return;
+            await openWorldbookSnapshots(name, { requireCurrentBook: true });
+        } catch (error) {
+            toastr.error(error.message, '条目快照');
+        } finally {
+            button.disabled = false;
+        }
+    },
+
+    async openRandomGroupFromToolbar(button, panel) {
+        const name = STATE.currentBookName;
+        if (!name) return toastr.warning('请先选择一本世界书');
+        const ticket = captureBookDialog('random-group', name, { requireCurrentBook: true });
+        button.disabled = true;
+        try {
+            const book = await prepareBookForEdit(ticket);
+            if (!book || !bookTicketCurrent(ticket) || STATE.currentBookName !== name || !panel?.isConnected) return;
+            openRandomGroups(name, book, this.bindSearchInput.bind(this), () => {
+                toastr.success('随机组已保存');
+            }, () => getContext().chatMetadata, ticket);
+        } catch (error) {
+            toastr.error(error.message, '随机组');
+        } finally {
+            button.disabled = false;
+        }
     },
 
     async open() {
@@ -270,41 +304,12 @@ export const UI = {
         this.bindSearchInput($('#wb-search-entry'), (val) => this.renderList(val));
         $('#btn-add-entry').onclick = () => Actions.addNewEntry();
         const snapshotButton = $('#btn-wb-snapshots');
-        snapshotButton.onclick = async () => {
-            const name = STATE.currentBookName;
-            if (!name) return toastr.warning('请先选择一本世界书');
-            snapshotButton.disabled = true;
-            try {
-                await Actions.flushPendingSave();
-                if (STATE.currentBookName === name && panel.isConnected) await openWorldbookSnapshots(name);
-            } catch (error) {
-                toastr.error(error.message, '条目快照');
-            } finally {
-                snapshotButton.disabled = false;
-            }
-        };
+        snapshotButton.onclick = () => this.openSnapshotsFromToolbar(snapshotButton, panel);
         $('#wb-quick-settings-state').textContent = worldbookQuickSummary();
         $('#btn-wb-quick-settings').onclick = () => openWorldbookQuickSettings()
             .catch(error => toastr.error(error.message, '悬浮球设置'));
         const randomGroupButton = $('#btn-random-group');
-        randomGroupButton.onclick = async () => {
-            const name = STATE.currentBookName;
-            if (!name) return toastr.warning('请先选择一本世界书');
-            randomGroupButton.disabled = true;
-            try {
-                await Actions.flushPendingSave();
-                const book = await getContext().loadWorldInfo(name);
-                if (STATE.currentBookName !== name || !panel.isConnected) return;
-                if (!book) throw new Error('世界书不存在');
-                openRandomGroups(name, book, this.bindSearchInput.bind(this), () => {
-                    toastr.success('随机组已保存');
-                }, () => getContext().chatMetadata);
-            } catch (error) {
-                toastr.error(error.message, '随机组');
-            } finally {
-                randomGroupButton.disabled = false;
-            }
-        };
+        randomGroupButton.onclick = () => this.openRandomGroupFromToolbar(randomGroupButton, panel);
         $('#btn-filter-enabled').onclick = (e) => {
             STATE.showOnlyEnabled = !STATE.showOnlyEnabled;
             e.currentTarget.classList.toggle('active', STATE.showOnlyEnabled);
@@ -573,7 +578,9 @@ export const UI = {
 
     async renderRegexEditor() {
         const host = document.getElementById('wb-regex-editor');
-        if (host && STATE.editorMode === 'regex') await mountRegexManager(host, STATE.currentBookName);
+        if (host && STATE.editorMode === 'regex') {
+            await mountRegexManager(host, STATE.currentBookName, false, { requireCurrentBook: true });
+        }
     },
 
     renderBookSelector() {

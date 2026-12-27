@@ -1,3 +1,5 @@
+import { captureTarget, indexBook, judgeTarget } from './worldbook-identity.js';
+
 const CHAT_KEY = 'kelaode_worldbook_controls';
 const SNAPSHOT_KEY = 'kelaode_worldbook_snapshots';
 
@@ -98,6 +100,42 @@ export function storeSnapshot(book, name, states, members) {
 
 export function captureSnapshotState(entry, disabled) {
     return { fingerprint: entryFingerprint(entry), disabled };
+}
+
+/** 打开快照弹窗时冻结的逐条目标证据；只存内存，不写书、不进历史快照格式。 */
+export function captureSnapshotTargets(book) {
+    const index = indexBook(book);
+    const targets = new Map();
+    for (const uid of index.entries.keys()) targets.set(uid, captureTarget(index, uid));
+    return targets;
+}
+
+/**
+ * 保存前核对：全快照核对打开时纳入的全部原对象；分组只核对本次所选成员。
+ * 目标身份失效、重复/坏标，或保存依赖的旧散列字段已变，整次拒绝。
+ * 外部纯新增不在 targets 中，由 storeSnapshot 按当前盘值纳入（不套旧草稿）。
+ */
+export function validateSnapshotDraft(currentBook, states, members, targets) {
+    const index = indexBook(currentBook);
+    const draft = states instanceof Map ? states : new Map(Object.entries(states || {}));
+    const savedTargets = targets instanceof Map ? targets : new Map(Object.entries(targets || {}));
+    const selected = members ? new Set([...members].map(Number)) : null;
+    if (selected && !selected.size) throw new Error('请选择仍存在的分组条目');
+    const uids = selected ? [...selected] : [...savedTargets.keys()].map(Number);
+    for (const uid of uids) {
+        const target = savedTargets.get(uid) ?? savedTargets.get(String(uid));
+        if (!target || !target.present) throw new Error('快照目标已变化，请重新打开');
+        const relation = judgeTarget(target, index);
+        if (relation !== 'same' && relation !== 'compatible') {
+            throw new Error('快照目标已被删除、替换或重复，请重新打开');
+        }
+        const current = index.entries.get(uid);
+        const state = draft.get(uid) ?? draft.get(String(uid));
+        if (!current || !state || state.fingerprint !== entryFingerprint(current.raw)) {
+            throw new Error('快照目标所依赖的状态已变化，请重新打开');
+        }
+    }
+    return true;
 }
 
 export function applyEntryGroup(context, chatId, name, book, group) {

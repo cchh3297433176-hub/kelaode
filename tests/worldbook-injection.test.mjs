@@ -4,8 +4,15 @@ import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 
 const source = await readFile(new URL('../worldbook-chat.js', import.meta.url), 'utf8');
-const module = new vm.SourceTextModule(source, { context: vm.createContext({ crypto }) });
-await module.link(() => {});
+const context = vm.createContext({ crypto });
+const identity = new vm.SourceTextModule(await readFile(new URL('../worldbook-identity.js', import.meta.url), 'utf8'), { context });
+const module = new vm.SourceTextModule(source, { context });
+await identity.link(() => {});
+await identity.evaluate();
+await module.link(specifier => {
+    if (specifier === './worldbook-identity.js') return identity;
+    throw new Error('Missing fixture module ' + specifier);
+});
 await module.evaluate();
 const { effectiveWorldbookNames, regexWorldbookNames, writeBookControl, getBookControl, snapshotEntryDisabled, captureSnapshotState } = module.namespace;
 const key = 'kelaode_worldbook_controls';

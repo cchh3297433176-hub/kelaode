@@ -27,7 +27,7 @@
 - 已被删掉的书不会被空书兜底重建（`saveBookEntries` 默认 `allowCreate: false`）；
 - 宿主全局防抖不再参与：A 的保存不会被随后 B 的保存顶掉，4xx/5xx 也不会被当成成功。
 
-插件自己的世界书写入都排在 `worldbook-regex.js` 的 `queueWrite` 串行队列上，不会和自己打架。快照、随机组、配套正则、迁移与导入更新都走 `updateBook()` / `saveBookChecked`：**锁内权威读取**之后只改自己那块扩展数据，不用这一页的旧缓存当整书基准。
+插件自己的世界书写入都排在 `worldbook-write-queue.js` 的同一把串行写队列上，不会和自己打架。条目会话、增删复制、排序批量、书级操作和扩展写入共用这一把队列。扩展写入口（快照、随机组、配套正则）统一经 `worldbook-shared-write.js` 调回 `Actions.updateExtensionBook`：锁内新读、核对、写入与只读回读，锁外按仍然有效的书实例发布会话/宿主缓存、通知和正则同步。
 
 ## 待写状态：按书记录，成功后推进基线，失败不摘除
 
@@ -124,7 +124,28 @@
 
 **R9-B2.5 定向修复**：`actions.js` 的 `worldbook-identity.js` 命名导入补回 `entrySnapshot` 与 `entryFingerprint`，真实 ESM 作用域下会话引擎的复制/删除、分组排序、批量不可递归和旧引擎复制/删除不再抛 `ReferenceError`；新增真实 `SourceTextModule` 加载 `actions.js` 的 `tests/r9b24-review.test.mjs` 保留，不靠全局补变量掩盖漏导入。改名恢复的绑定迁移在宿主书单刷新、角色绑定迁移等 await 之后重新 `getContext()`：旧 `scope` 只作原身份限制，聊天迁移必须同时满足实时聊天 ID、原元数据对象引用和仍指旧名；等待期间切聊天或换元数据时保留当前选择，不修改旧聊天对象、不触发 `saveMetadataDebounced`，记为 `chat-binding` 待核对；合法的全局绑定仍迁移并单独保存。写新已落盘但首次读回失败且尚未发删旧时，用独立 `pendingNewCopies` 记录待核对副本；旧书不预留、仍可加载编辑，恢复只读复核新名（再失败保留记录；确认缺失解除；内容不符不认领），确认匹配后才换代/发布/通知一次并同步真实书单；绝不续删旧名、重发 edit 或迁移旧书绑定。新增 `tests/r9b25-followups.test.mjs` 覆盖复核再失败、确认未落盘、内容已变和旧书始终可写。
 
-**未接通（留给 B3）**：弹窗打开基准与 B3 目标复核、随机组/快照/配套正则的操作目标核对、冲突差异 UI。旧引擎只留隔离对照。
+## R9-B3：共用扩展保存链、打开基准与目标复核
+
+**旧引擎仍保留到本阶段末尾的收口提交**：本次提交先落 B3 共用扩展保存链、打开基准、随机组/快照/配套正则目标复核与真实 ESM 入口回归；`pendingWrites` 旧整表分支、`flushPendingSave` 旧分支、`settleBeforeStructureChange`、`localStorage` 的 `wb_save_engine_v9` 开关与 `Actions.setEngine()` 仍在，供 R6/R7/R8/R9-B2 的旧路径回归继续使用，随后由单独提交收掉并迁移这些测试。`compareEntry` / `planEntryDiff` 以及 R6/R7/R8/R9-B2 里直接走 `API.saveEntryDiff`、`saveBookEntries`、`createEntry`、`deleteEntry/copyEntry` 的回归保留作隔离参照，不作为生产回退开关。冲突差异/重新定位/确认应用 UI 仍留给阶段 C。
+
+**共用队列与扩展保存链**：全局写队列拆到 `worldbook-write-queue.js`；`worldbook-regex.js` 的 `withWorldbookWriteLock` 只是转出，不再持第二把锁。`worldbook-shared-write.js` 仅做薄桥，唯一的实现在 `Actions`：
+
+- **书票据**：从编辑页工具条打开的弹窗在第一个 `await` 前同步捕获 `{book, incarnation, sessionId/instanceId, epoch, charId, groupId, chatId, chatMetadata}`，按来源可带 `requireCurrentBook` + `loadIntentId`；独立入口（快捷快照、原生正则面板/独立编辑）按显式书名取票，不与编辑页当前书的 `EntryWrites` 凭据混用。书实例、会话实例、上下文任一变化或整书覆盖换代，票据即失效。
+- **打开基准** `Actions.prepareBookForEdit(ticket)`：只等这本书自己的 `flushBookSession`，不等待别的书；`unverified` / 失败 / 未结草稿直接拒绝打开。随后做**一次** `readBookFromDiskResult(name, {syncCache:false})` 权威读，再核票据并 `session.observe`；接受后才 `acceptBookSnapshot`，不用宿主缓存兜底。打开时不发写请求。
+- **共用保存** `Actions.updateExtensionBook`（对外 `worldbook-regex.js` 的 `updateBook` 已改为调用它）：同步票据 → 锁外只等本书待写 → 锁内 `checkPendingStructureLocked` → 权威新读 → 在回调用最新盘面计算整本 `next` → 生成仅覆盖本次改动顶层字段/条目字段的后置条件 → 写前再读确保整本盘面未被替换 → `postBook` → 只读回读核对。成功后先在锁内返回，**锁外**对同一书实例接纳会话视图、写宿主缓存，并按每次实际保存独立的写操作号通知一次；配套正则的 `synchronize()` 也在锁外执行。
+- **失败与未确认**：明确 HTTP 失败/请求未发出抛错、不写缓存不发通知，弹窗保留名称、选择和草稿；`sent` 但回读失败、或断线 `unknown` 且只读核对不能证明已生效时，把 `{opId, kind:'book-update', pending}` 留在 `unconfirmedStructure`，零通知、不发布、不自动重放。后续任何该书的扩展/结构/书级操作先经 `checkPendingStructureLocked` 只读核对：读取仍失败或证据不足继续阻止；`checkStructurePostcondition` 判 `applied` / `not-applied` 才结清，已生效不补发成功通知、不重复写。后置条件只比对本次改动的顶层字段和条目字段，外页随后新增无关条目不会被误判成未生效。
+
+**真实入口**：`ui.js` 的 `openSnapshotsFromToolbar` / `openRandomGroupFromToolbar` / `renderRegexEditor` 分别覆盖面板 `ui.js:272–305,576`；`worldbook-quick.js:251` 悬浮球快照直开仍走 `openWorldbookSnapshots(name)`，显式操作该行显示的书（可以为非编辑页当前书），并先落盘那本书自己的待写；`worldbook-regex.js:192,443` 原生面板编辑与独立管理器走 `openManager`，编辑页管理器走 `mountRegexManager`。原有 DOM 结构、按钮与文案未改。
+
+**随机组**（`worldbook-random.js`）：打开时一次性保存每个条目的身份证据与依赖状态；点击保存时冻结 `initial ∪ selected`（含新增/保留/移出成员）、`count`、`label`、`rotation`、原成员集合与原设置，排队回调不再读实时控件/Set。锁内先核当前组成员集合、设置与抽取数未变，再逐目标判身份与依赖（会被覆盖的 `group/disable/constant/vectorized/groupOverride/groupWeight/useGroupScoring`、入组限制、权重、简单组资格）。可靠同标只改了依赖外字段时保留对方内容；同 UID 换对象、移出/待选对象被换、组成员或设置被改、无标整条有变都整次拒绝、零写、弹窗保留选择。只有实际改了条目字段且起点为无标整条一致的成员同笔补标，仅改组设置不补标、不改写成员；运行时抽取/轮换算法未动。
+
+**条目快照**（`worldbook-chat.js` / `worldbook-snapshots.js`）：`captureSnapshotTargets` 在打开基准上为条目建立仅内存的身份/完整快照证据，`validateSnapshotDraft` 在保存前核对。全快照核对打开时纳入的全部原条目，分组快照只核对所选成员；目标删除、换标、复用、重复/坏标，或保存所依赖的旧快照散列字段变化时整体拒绝。可靠同标且非依赖字段变化时保留对方内容，按当前条目重算存储指纹并保留仍匹配的草稿开关；打开后外页纯新增的条目由 `storeSnapshot` 沿用当前盘值，不套旧草稿。保存扩展本身不补写条目标记，不改历史快照格式、不迁移旧快照。选择/应用分组到聊天前另核聊天 ID、元数据引用与票据，切换聊天或换代后不把旧分组写入新聊天；只有核对成功后弹窗自己的 `book` 才换成本次保存结果。
+
+**配套正则**（`worldbook-regex.js`）：`ruleView` / `matchedRule` / `matchedNeighbor` 按打开或点击时的规则 `id`、规范化内容与相邻关系核对；编辑/启停/移除/上移按当前规则块的位置处理，不套用旧 index，普通新增保留并发无关规则。编辑弹窗入口会建立权威打开基准，失败保留表单内容与选择；新增规则先核 ID 不存在。`moveExisting` 保留迁移源位置与内容校验，先经共用链把新 id 规则追加到目标，源位置保存失败时只在目标书实例、页面上下文仍有效时重新读盘并按本次 `addedIds` 过滤补偿，不覆盖同期无关规则；目标写入结果未知或目标已换代时绝不补偿新实例，也不删源或自动重试。
+
+**B3 测试**：新增真实 ESM 入口回归 `tests/r9b3-r6-2.test.mjs`（10 项）、`tests/r9b3-extension-chain.test.mjs`（6 项）、`tests/r9b3-entry-ui.test.mjs`（6 项）；三个文件都通过 `vm.SourceTextModule` 加载原始生产模块，只替换宿主、DOM 最小桩与 HTTP 端点，没有剥离 import 的全局兜底。覆盖 R6-2 三轮正例（乙先改再开、弹窗已开改可靠同标非依赖字段/纯新增）、快照同 UID 同旧散列换对象、分组仅核所选、随机组移出/待选被换、设置变化、补标边界、正则规则/邻项变化、迁移成功/失败补偿/换代不补偿/未知不重放、打开基准权威读、只等本书、500 保留重试、断线已写/未写、回读失败与只恢复不重放、通知锁外重入（legacy 收口用例在下一提交加入），以及面板工具条、悬浮球直开其他书、编辑器/独立/原生面板入口。
+
+**未验与边界**：B3 仍为隔离 Node/最小 DOM 合成回归，未做真实 SillyTavern、真实 Chromium 双页、390×844 触控和原生磁盘读回；完整 B 候选交序白复审后由 DOGG 独立原生验收。宿主机无 CAS 的读写间隙、完全不可观测的同名同内容恢复、历史快照格式与整页刷新丢失内存草稿仍为既有边界；冲突差异/重新定位 UI、缺省语义统一、优先级纯显示与性能对照留到阶段 C。
 
 ## 写入结果：区分全成、部分、冲突、失败、未写入
 
@@ -203,12 +224,12 @@
 | 换角色 / 群 / 聊天 | `Actions.handleContextSwitch` | 当前书 | `contextEpoch` 递增，撤销旧写权与统计，再按新身份重读 | 不直接写；编辑需重新验证后才启用 |
 | 新建世界书 | `Actions.actionCreateNew` | 用户输入的书名 | 锁内权威读确认名称不存在 | `API.createWorldbook` |
 | 导入新书 / 更新已有书 | `Actions.actionHandleImport` | 用户选定的书名 | 入口冻结上下文；确认前权威读判定新建/覆盖并冻结基线、本页待写与 updateRegex；锁外等本书在途；锁内复核目标版本/存在性与上下文，最终读返回后再核页面，导入旧标全部换新；不降级、结果未知先隔离 | `postBook` + 回读核对；发前过期零写，发后按原实例结算且不清空新页面；确认成功后一次 `reviveBook` |
-| 条目快照保存与恢复 | `worldbook-snapshots.js` | 对话打开时的书名 | `updateBook` 锁内权威读取，只改自己的扩展块 | `saveBookChecked` |
-| 随机组保存 | `worldbook-random.js` | 打开弹窗时的书名 | 同上（组成员变化会拒绝并要求重开） | `saveBookChecked` |
-| 配套正则编辑/联动 | `worldbook-regex.js` | 显式书名 | 同上 | `saveBookChecked` |
-| 正则迁移 + 失败补偿 | `worldbook-regex.js` `moveExisting` | 显式书名 | 锁内权威读；补偿只按本次新增的 id 撤销 | `saveBookChecked` |
+| 条目快照保存与恢复 | `worldbook-snapshots.js` | 打开弹窗时的书名（快捷入口可为非当前书） | 打开时捕获票据/聊天元数据/逐条证据与草稿；`validateSnapshotDraft` 全快照核全部原对象、分组只核所选，目标缺失/换标/重复或依赖散列变化整体拒绝 | 共用 `updateExtensionBook`：锁内新读、只改自己的扩展块、写前复核与只读回读；确认后才替换弹窗本地 `book` |
+| 随机组保存 | `worldbook-random.js` | 打开弹窗时的书名 | 点击时冻结初始∪所选、设置、原成员、资格与覆盖字段；锁内逐目标核身份/依赖、组设置与计数 | 共用保存链；只给实际改动且兼容的无标成员补标，仅改设置不补标 |
+| 配套正则编辑/联动 | `worldbook-regex.js` | 显式书名 | 规则 ID/内容/邻项与新增 ID 核对；打开基准与票据来自共用链 | 共用保存链；锁外 `synchronize()` |
+| 正则迁移 + 失败补偿 | `worldbook-regex.js` `moveExisting` | 显式书名 | 迁出源规则/位置校验；目标换代、上下文变化或写入结果未知时不补偿；补偿只按本次 `addedIds` 过滤 | 共用保存链写目标；补偿也只经共用链并保留并发无关规则 |
 
-这些链路按书名直写，不经过 `STATE.entries`，因此不会把 A 的内容写进 B；它们和条目写入共用 `queueWrite` 串行队列，避免同一条链上的读改写互相覆盖。
+这些链路按书名直写，不经过 `STATE.entries`，因此不会把 A 的内容写进 B；它们和条目写入共用 `worldbook-write-queue.js` 的同一把串行写队列。独立入口按显式书名使用自己的票据，不强套编辑页当前书的凭据。
 
 ## 不在本插件范围内的写入
 
@@ -218,7 +239,7 @@
 
 ## 测试与未验边界
 
-合成回归（`node --experimental-vm-modules` 跑 `tests/*.test.mjs`；截至 R9-B2.5 共 463 项通过）：
+合成回归（`node --experimental-vm-modules --test --test-isolation=none tests/*.test.mjs`；截至 R9-B3 提交一 共 484 项通过）：
 
 - `tests/worldbook-write-guard.test.mjs`（14 项，内存宿主 + 可挂起读取）：A/B 延迟加载下的重排、批量、拖拽、增删、复制拒绝；正文弹窗跨书提交被拒；改名等待保存后切书不改到另一本；删书后迟到读回不授权、不复活；防抖旧列表不覆盖新增/删除/外部更新；排序弹窗取消不污染；换聊天撤销写权；保存失败保留可重试；加载中切模型读回重建统计。
 - `tests/worldbook-io.test.mjs`（6 项）：权威读取绕开缓存、受检写入等响应并回读核对、非 2xx 抛错、回读不一致报错、`stableStringify` 与键序无关、删书后缓存摘除。
@@ -249,7 +270,10 @@
 - `tests/r9b24-followups.test.mjs`（6 项，R9-B2.4 补充）：恢复时已切聊天/改选全局不被覆盖、同聊天新选择不被覆盖、书单刷新失败与主世界书绑定迁移失败分别上报旧新两个名字、待核对恢复等待期间 `actionRename` 不把 B 当新目标、新建恢复书单失败单报且实例/通知/请求各一次。
 - `tests/r9b24-review.test.mjs`（12 项，R9-B2.4 独立复审）：`da31336` 上 2 通过 / 10 失败，B2.5 修复后 12 / 12 通过；真实 ESM 加载 `actions.js` 覆盖普通编辑、会话复制/删除、分组排序、批量不可递归、旧引擎复制/删除带身份到 API；恢复书单刷新期间切聊天（不切/共享元数据/独立元数据）不覆盖新选择；写新首次读回失败后重开原书只读复核副本并同步书单。
 - `tests/r9b25-followups.test.mjs`（3 项，R9-B2.5 补充）：写新待核对复核再失败保留记录且不封旧书、恢复只读核对并同步书单但不删旧/不改绑；确认 X 未落盘解除待核对；X 内容已变不认领、不通知、不删旧 A。
+- `tests/r9b3-r6-2.test.mjs`（10 项，R9-B3 真实 ESM）：乙先改再开的三轮正例；弹窗已开改可靠同标非依赖字段/纯新增；快照同 UID 同名同旧散列换对象、分组仅核所选、依赖字段变化、聊天切换/整书换代拒绝、应用到聊天保护；随机组移出/待选被换、设置变化、依赖字段变化与补标边界；正则规则/邻项/换代拒绝且不误写其他规则。
+- `tests/r9b3-extension-chain.test.mjs`（6 项，R9-B3 真实 ESM）：权威打开基准只读一次而非宿主缓存、先等本书且别书在途不挡；POST 500 保留名称/控件选择并可重试；断线已写只读确认一次；断线未写未确认后再次核对才可重发；回读失败保持未确认、读失败阻止重复、恢复后按后置条件结清且不自动重放；通知在锁外，监听器重入同一队列不死锁。
+- `tests/r9b3-entry-ui.test.mjs`（6 项，R9-B3 真实 ESM + 最小 DOM）：面板工具条快照/随机组入口等本书待写；快捷悬浮球为编辑页非当前书打开快照并保留当前页；ui.js 正则编辑器入口权威基准与独立编辑非当前书；原生正则面板编辑按钮；正则迁移成功/源失败按 addedIds 补偿且保留并发规则/换代不补偿；目标写入未知不删源不重试不补偿。
 
 本机 st-lab 原生回归（真实面板 + 原生接口 + 磁盘哈希回读，baseline / cloud 两种模式）：`st-lab/tools/dogg-p0-repro.mjs` 的 `r7-1..r7-4` 覆盖首笔失败、快照/随机组/正则覆盖、uid 复用、排序与批量部分冲突；`r8-1..r8-3` 覆盖同一条目连续编辑三组、uid 复用后五个字段与控制组、排序与批量在原弹窗重试；`r9-1..r9-12` 覆盖切书往返、在途续写、外部更新、冲突草稿、回读失败、慢请求、迟到读；`r9-a2-*` 覆盖本轮的展示起点、迟到核对与缓存回退；`r1..r5` 覆盖等待保存后切书、跨书快速保存、双页面并发、保存失败与连续操作、旧数据兼容；另有 390px 触屏编辑。
 
-未验：宿主机无 CAS 时的读写间隙竞态（见上一节，需要宿主事务支持）；真实第三方插件同书并写；双重正则与切卡撤销；移动端拖拽手势；外部以「删除后重建」方式复用 uid 且两边都没有真实标记时，完全同名同内容重建在客户端无法证明连续性（单列为边界；一旦有任一持久字段变化或换标即拒写保稿）。B2 的屏障与书级操作已在合成测试覆盖（`tests/r9b2-structure.test.mjs`、`tests/r9b2-barrier.test.mjs`、`tests/r9b2-api-rename.test.mjs`），真实 Chromium 双页与原生接口回归待 DOGG 验收；B3（弹窗基准、随机组/快照/正则目标复核、冲突差异 UI）未接通。索引仍会为每条序列化整条内容，observe 与核对各自建一次索引；本轮不合并快照复用，性能对照留到 C。
+未验：宿主机无 CAS 时的读写间隙竞态（见上一节，需要宿主事务支持）；真实第三方插件同书并写；双重正则与切卡撤销；移动端拖拽手势；外部以「删除后重建」方式复用 uid 且两边都没有真实标记时，完全同名同内容重建在客户端无法证明连续性（单列为边界；一旦有任一持久字段变化或换标即拒写保稿）。B2 的屏障与书级操作、B3 的共用扩展链与三类入口已在隔离 Node/最小 DOM 合成测试覆盖，真实 SillyTavern、Chromium 双页、390×844 触控与原生磁盘读回待完整 B 候选由 DOGG 验收。冲突差异/重新定位/确认应用 UI、缺省值统一、优先级纯显示与性能对照仍在阶段 C，未提前实施。索引仍会为每条序列化整条内容，observe 与核对各自建一次索引；本轮不合并快照复用，性能对照留到 C。

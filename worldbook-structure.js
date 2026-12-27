@@ -352,6 +352,63 @@ export function planSortGroups(diskData, groups, orders) {
     return result;
 }
 
+function storedFieldRecord(raw, field) {
+    const present = !!raw && Object.hasOwn(raw, field);
+    return { present, value: present ? raw[field] : undefined };
+}
+
+function sameStoredRecord(aPresent, aValue, bPresent, bValue) {
+    return aPresent === bPresent && stableStringify(aValue) === stableStringify(bValue);
+}
+
+/**
+ * 扩展更新（快照/随机组/配套正则）的后置条件：只比较本次真正改动的顶层字段与条目字段。
+ * 外页随后新增无关条目或修改无关字段，不得把已确认落盘的本笔操作拖成永远未确认。
+ */
+export function createBookUpdatePostcondition(baseline, next) {
+    const before = baseline && typeof baseline === 'object' ? baseline : {};
+    const after = next && typeof next === 'object' ? next : {};
+    const top = [];
+    const topKeys = new Set([...Object.keys(before), ...Object.keys(after)]);
+    topKeys.delete('entries');
+    for (const key of topKeys) {
+        const from = storedFieldRecord(before, key);
+        const to = storedFieldRecord(after, key);
+        if (sameStoredRecord(from.present, from.value, to.present, to.value)) continue;
+        top.push({ key, fromPresent: from.present, from: cloneValue(from.value),
+            toPresent: to.present, to: cloneValue(to.value) });
+    }
+    const beforeIndex = indexBook(before);
+    const afterIndex = indexBook(after);
+    const entries = [];
+    const uids = new Set([...beforeIndex.entries.keys(), ...afterIndex.entries.keys()]);
+    for (const uid of uids) {
+        const oldTarget = beforeIndex.entries.get(uid);
+        const newTarget = afterIndex.entries.get(uid);
+        if (!oldTarget && newTarget) {
+            entries.push({ uid, kind: 'added', key: newTarget.key, tag: newTarget.tag, snapshot: newTarget.snapshot });
+            continue;
+        }
+        if (oldTarget && !newTarget) {
+            entries.push({ uid, kind: 'removed', key: oldTarget.key, tag: oldTarget.tag, snapshot: oldTarget.snapshot });
+            continue;
+        }
+        if (!oldTarget || !newTarget) continue;
+        const fields = {};
+        const names = new Set([...Object.keys(oldTarget.raw), ...Object.keys(newTarget.raw)]);
+        names.delete('uid');
+        for (const field of names) {
+            const from = storedFieldRecord(oldTarget.raw, field);
+            const to = storedFieldRecord(newTarget.raw, field);
+            if (sameStoredRecord(from.present, from.value, to.present, to.value)) continue;
+            fields[field] = { fromPresent: from.present, from: cloneValue(from.value),
+                toPresent: to.present, to: cloneValue(to.value) };
+        }
+        if (Object.keys(fields).length) entries.push({ uid, kind: 'changed', fields });
+    }
+    return { kind: 'book-update', expected: { top, entries } };
+}
+
 /** 结构操作结果未知时，用后续权威读只读核对操作后置条件。 */
 export function checkStructurePostcondition(pending, data) {
     const index = data ? indexBook(data) : null;
@@ -428,6 +485,64 @@ export function checkStructurePostcondition(pending, data) {
         case 'rename-book': {
             if (!data) return 'not-applied';
             return stableStringify(data) === pending.expected.dataStable ? 'applied' : 'blocked';
+        }
+        case 'book-update': {
+            if (!data) return 'blocked';
+            const index = indexBook(data);
+            let applied = 0;
+            let unchanged = 0;
+            let total = 0;
+            const expectValue = (currentPresent, currentValue, fromPresent, fromValue, toPresent, toValue) => {
+                if (sameStoredRecord(currentPresent, currentValue, toPresent, toValue)) return 'applied';
+                if (sameStoredRecord(currentPresent, currentValue, fromPresent, fromValue)) return 'unchanged';
+                return 'blocked';
+            };
+            for (const item of pending.expected?.top || []) {
+                total += 1;
+                const state = expectValue(Object.hasOwn(data, item.key), data[item.key],
+                    item.fromPresent, item.from, item.toPresent, item.to);
+                if (state === 'blocked') return 'blocked';
+                if (state === 'applied') applied += 1;
+                else unchanged += 1;
+            }
+            for (const item of pending.expected?.entries || []) {
+                if (item.kind === 'added') {
+                    total += 1;
+                    const current = captureTarget(index, item.uid);
+                    if (!current.present) unchanged += 1;
+                    else if (!current.ambiguous && current.tag === (item.tag || '')
+                        && current.snapshot === item.snapshot && String(current.key) === String(item.key)) applied += 1;
+                    else return 'blocked';
+                } else if (item.kind === 'removed') {
+                    total += 1;
+                    const current = captureTarget(index, item.uid);
+                    if (!current.present) applied += 1;
+                    else if (!current.ambiguous && current.tag === (item.tag || '')
+                        && current.snapshot === item.snapshot && String(current.key) === String(item.key)) unchanged += 1;
+                    else return 'blocked';
+                } else if (item.kind === 'changed') {
+                    const current = captureTarget(index, item.uid);
+                    if (!current.present || current.ambiguous) return 'blocked';
+                    const target = index.entries.get(Number(item.uid));
+                    let allTo = true;
+                    let allFrom = true;
+                    for (const [field, pair] of Object.entries(item.fields || {})) {
+                        const currentField = storedFieldRecord(target.raw, field);
+                        if (!sameStoredRecord(currentField.present, currentField.value,
+                            pair.toPresent, pair.to)) allTo = false;
+                        if (!sameStoredRecord(currentField.present, currentField.value,
+                            pair.fromPresent, pair.from)) allFrom = false;
+                    }
+                    total += 1;
+                    if (allTo) applied += 1;
+                    else if (allFrom) unchanged += 1;
+                    else return 'blocked';
+                }
+            }
+            if (!total) return 'not-applied';
+            if (applied === total) return 'applied';
+            if (unchanged === total) return 'not-applied';
+            return 'blocked';
         }
         default:
             return 'blocked';

@@ -22,6 +22,7 @@ import {
 import {
     captureRowEvidence,
     checkStructurePostcondition,
+    createBookUpdatePostcondition,
     groupKeyOf,
     nextUidOf,
     planCopyEntry,
@@ -344,6 +345,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         confirmBookUpdate: async () => ({ confirmed: false, updateRegex: false }),
         pickUpdateBook: () => {},
         requestRegexSync: () => {},
+        installSharedWriteHooks: () => {},
         saveBookChecked: async () => {},
         updateBook: async () => {},
         rekeyEntries,
@@ -351,6 +353,7 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         groupKeyOf,
         nextUidOf,
         checkStructurePostcondition,
+        createBookUpdatePostcondition,
         planFieldChanges: planFieldChanges,
         applyKelaodeTheme() {},
         resolveKelaodeTheme: () => ({}),

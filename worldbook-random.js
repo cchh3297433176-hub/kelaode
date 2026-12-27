@@ -1,5 +1,7 @@
 import { updateBook } from './worldbook-regex.js';
 import { effectiveWorldbookNames, entryFingerprint, getBookControl, readSnapshots, snapshotEntryDisabled } from './worldbook-chat.js';
+import { ENTRY_TAG, captureTarget, freshTag, indexBook, judgeTarget, sameFieldValue, stableStringify, useTags } from './worldbook-identity.js';
+import { captureBookDialog } from './worldbook-shared-write.js';
 
 const COUNTS_KEY = 'kelaode_worldbook_draw_counts';
 const OPTIONS_KEY = 'kelaode_worldbook_random_options';
@@ -68,6 +70,27 @@ function progressFor(metadata, key) {
 
 function entryKey(entry) {
     return `${entry.uid}:${entryFingerprint(entry)}`;
+}
+
+const OVERWRITE_FIELDS = ['group', 'disable', 'constant', 'vectorized', 'groupOverride', 'groupWeight', 'useGroupScoring'];
+
+function storedField(entry, field) {
+    const present = Object.hasOwn(entry, field);
+    return { present, value: present ? entry[field] : undefined };
+}
+
+/**
+ * 随机组写入依赖的条目状态：会被覆盖的字段、入组资格与权重口径。
+ * 可靠同标但只改了这里以外的字段（例如正文、顺序）时，保留对方改动；这里变了就整次拒绝。
+ */
+function randomDependency(entry) {
+    return {
+        fields: Object.fromEntries(OVERWRITE_FIELDS.map(field => [field, storedField(entry, field)])),
+        restricted: hasTriggerRestrictions(entry),
+        groups: groupNames(entry),
+        simple: isSimpleGroup([entry]),
+        weight: entryWeight(entry),
+    };
 }
 
 function drawWeighted(entries, count, weight = entryWeight, random = Math.random) {
@@ -233,25 +256,52 @@ function makeGroupName(bookName) {
 }
 
 export function applyRandomGroup(book, group, selected, previousMembers, count = 1, previousCount = 1,
-    options = groupOptions(book, group), previousOptions = options) {
+    options = groupOptions(book, group), previousOptions = options, frozen = null) {
+    if (frozen) {
+        group = frozen.group;
+        selected = frozen.selected;
+        previousMembers = frozen.previousMembers;
+        count = frozen.count;
+        previousCount = frozen.previousCount;
+        options = frozen.options;
+        previousOptions = frozen.previousOptions;
+    }
+    const selectedIds = new Set([...selected].map(Number));
+    const previousIds = new Set([...previousMembers].map(Number));
     const entries = Object.values(book.entries ?? {});
     const members = groupsIn(entries).get(group) ?? [];
     const memberIds = new Set(members.map(entry => entry.uid));
     const currentOptions = groupOptions(book, group);
-    if (memberIds.size !== previousMembers.size || [...memberIds].some(uid => !previousMembers.has(uid))
+    if (memberIds.size !== previousIds.size || [...memberIds].some(uid => !previousIds.has(uid))
         || !isSimpleGroup(members) || drawCount(book, group) !== previousCount
         || currentOptions.label !== previousOptions.label || currentOptions.rotation !== previousOptions.rotation) {
         throw new Error('包含组已变化，请重新打开随机组');
     }
-    const byId = new Map(entries.map(entry => [entry.uid, entry]));
-    for (const uid of selected) {
-        const entry = byId.get(uid);
-        if (!entry || (!memberIds.has(uid) && (groupNames(entry).length || hasTriggerRestrictions(entry)))) {
+    const index = indexBook(book);
+    if (frozen) {
+        if (!(frozen.targets instanceof Map)) throw new Error('候选条目已变化，请重新打开随机组');
+        for (const uid of new Set([...previousIds, ...selectedIds])) {
+            const saved = frozen.targets.get(uid);
+            const current = index.entries.get(uid);
+            if (!saved || !current) throw new Error('候选条目已变化，请重新打开随机组');
+            const relation = judgeTarget(saved.evidence, index);
+            if (relation !== 'same' && relation !== 'compatible') {
+                throw new Error('候选条目已变化，请重新打开随机组');
+            }
+            if (stableStringify(randomDependency(current.raw)) !== saved.dependency) {
+                throw new Error('候选条目已变化，请重新打开随机组');
+            }
+        }
+    }
+    const byId = new Map(index.entries.values().map(target => [target.uid, target.raw]));
+    for (const uid of selectedIds) {
+        const entry = byId.get(Number(uid));
+        if (!entry || (!memberIds.has(Number(uid)) && (groupNames(entry).length || hasTriggerRestrictions(entry)))) {
             throw new Error('候选条目已变化，请重新打开随机组');
         }
     }
-    if (!previousMembers.size && selected.size < 2) throw new Error('请至少选择两条候选');
-    if (!Number.isSafeInteger(count) || count < 1 || count > Math.max(1, selected.size)) {
+    if (!previousIds.size && selectedIds.size < 2) throw new Error('请至少选择两条候选');
+    if (!Number.isSafeInteger(count) || count < 1 || count > Math.max(1, selectedIds.size)) {
         throw new Error('抽取条数不能超过组内条目数');
     }
     const extensions = { ...book.extensions };
@@ -263,22 +313,37 @@ export function applyRandomGroup(book, group, selected, previousMembers, count =
     const allOptions = { ...extensions[OPTIONS_KEY] };
     const label = String(options.label ?? '').trim().slice(0, 48);
     delete allOptions[group];
-    if (selected.size && (label || options.rotation)) {
+    if (selectedIds.size && (label || options.rotation)) {
         extensions[OPTIONS_KEY] = { ...allOptions, [group]: { label, rotation: Boolean(options.rotation) } };
     } else if (Object.keys(allOptions).length) extensions[OPTIONS_KEY] = allOptions;
     else delete extensions[OPTIONS_KEY];
+    const used = useTags(index);
     return {
         ...book,
         ...(book.extensions || Object.keys(extensions).length ? { extensions } : {}),
         entries: Object.fromEntries(Object.entries(book.entries ?? {}).map(([key, entry]) => {
+            let next = entry;
             if (memberIds.has(entry.uid)) {
-                return [key, selected.has(entry.uid) ? entry : { ...entry, group: '', disable: true }];
+                if (!selectedIds.has(Number(entry.uid))) next = { ...entry, group: '', disable: true };
+            } else if (selectedIds.has(Number(entry.uid))) {
+                next = {
+                    ...entry, constant: true, vectorized: false, group,
+                    groupOverride: false, groupWeight: 100, useGroupScoring: false,
+                };
             }
-            if (!selected.has(entry.uid)) return [key, entry];
-            return [key, {
-                ...entry, constant: true, vectorized: false, group,
-                groupOverride: false, groupWeight: 100, useGroupScoring: false,
-            }];
+            if (next === entry) return [key, entry];
+            const changed = OVERWRITE_FIELDS.some(field =>
+                !sameFieldValue(field, entry[field], next[field])
+                || Object.hasOwn(entry, field) !== Object.hasOwn(next, field));
+            if (!changed) return [key, entry];
+            // 只给真正改了条目字段、且起点是无标整条一致的成员同笔补标。
+            const saved = frozen?.targets?.get(Number(entry.uid));
+            if (saved && judgeTarget(saved.evidence, index) === 'compatible') {
+                const tag = freshTag(used);
+                used.add(tag);
+                next = { ...next, [ENTRY_TAG]: tag };
+            }
+            return [key, next];
         })),
     };
 }
@@ -287,7 +352,17 @@ function entryTitle(entry) {
     return entry.comment || `条目 #${entry.uid}`;
 }
 
-export function openRandomGroups(bookName, book, bindSearch, onSaved, getMetadata) {
+export function openRandomGroups(bookName, book, bindSearch, onSaved, getMetadata, ticket = null, metadataSnapshot = undefined) {
+    const dialogTicket = ticket || captureBookDialog('random-group', bookName, { requireCurrentBook: false });
+    const openIndex = indexBook(book);
+    const openTargets = new Map();
+    for (const target of openIndex.entries.values()) {
+        openTargets.set(target.uid, {
+            evidence: captureTarget(openIndex, target.uid),
+            dependency: stableStringify(randomDependency(target.raw)),
+        });
+    }
+    const metadata = metadataSnapshot !== undefined ? metadataSnapshot : getMetadata?.();
     const entries = Object.values(book.entries ?? {}).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     const groups = groupsIn(entries);
     const dialog = document.createElement('dialog');
@@ -344,7 +419,6 @@ export function openRandomGroups(bookName, book, bindSearch, onSaved, getMetadat
         select.add(option);
     }
 
-    const metadata = getMetadata?.();
     const { snapshot, groupStates } = getBookControl(metadata, bookName);
     const activeSnapshot = readSnapshots(book).find(item => item.id === snapshot);
     const disabled = entry => snapshotEntryDisabled(activeSnapshot, entry, groupStates);
@@ -353,7 +427,7 @@ export function openRandomGroups(bookName, book, bindSearch, onSaved, getMetadat
     const maxCount = () => Math.max(1, selected.size);
     const requestedCount = () => countInput.valueAsNumber;
     const options = () => ({ label: labelInput.value.trim(), rotation: rotationInput.checked });
-    const previewProgress = () => progressFor(getMetadata?.(), progressKey(bookName, select.value));
+    const previewProgress = () => progressFor(metadata, progressKey(bookName, select.value));
     function updateStatus(result = '') {
         const enabled = candidates();
         const removed = [...initial].filter(uid => !selected.has(uid)).length;
@@ -453,9 +527,26 @@ export function openRandomGroups(bookName, book, bindSearch, onSaved, getMetadat
         updateStatus();
         try {
             const group = select.value || makeGroupName(bookName);
+            // 点击这一刻冻结成员、设置、原成员集合与每个目标的打开时证据；排队回调不再读控件。
+            const chosen = new Set([...selected].map(Number));
+            const previous = new Set([...initial].map(Number));
+            const frozen = {
+                group,
+                selected: chosen,
+                previousMembers: previous,
+                count: requestedCount(),
+                previousCount: initialCount,
+                options: options(),
+                previousOptions: { label: initialOptions.label, rotation: initialOptions.rotation },
+                targets: new Map(),
+            };
+            for (const uid of new Set([...chosen, ...previous])) {
+                frozen.targets.set(uid, openTargets.get(uid) || null);
+            }
             await updateBook(bookName, book => applyRandomGroup(
-                book, group, selected, initial, requestedCount(), initialCount, options(), initialOptions,
-            ));
+                book, group, frozen.selected, frozen.previousMembers, frozen.count, frozen.previousCount,
+                frozen.options, frozen.previousOptions, frozen,
+            ), { ticket: dialogTicket });
         } catch (error) {
             saving = false;
             close.disabled = select.disabled = search.disabled = list.inert = false;

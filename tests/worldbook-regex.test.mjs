@@ -65,7 +65,6 @@ async function runtime() {
         },
         document: { getElementById: () => null, querySelectorAll: () => [] }, toastr: { error() {} } });
     const coreModule = new vm.SourceTextModule(coreSource, { context });
-    const chatModule = new vm.SourceTextModule(await readFile(new URL('../worldbook-chat.js', import.meta.url), 'utf8'), { context });
     const ctx = { get chatMetadata() { return state.metadata; }, getRequestHeaders: () => ({}), saveWorldInfo: async (name, book) => { state.books[name] = structuredClone(book); }, loadWorldInfo: async name => { if (state.waits[name]) await state.waits[name]; return state.books[name]; } };
     const bindings = {
         '../../../extensions.js': { getContext: () => ctx, extension_settings: state.settings },
@@ -84,9 +83,39 @@ async function runtime() {
     for (const [name, exports] of Object.entries(bindings)) modules.set(name, new vm.SyntheticModule(Object.keys(exports), function () {
         for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
     }, { context }));
-    const module = new vm.SourceTextModule(await readFile(new URL('../worldbook-regex.js', import.meta.url), 'utf8'), { context });
+    const readModule = async name => new vm.SourceTextModule(await readFile(new URL(`../${name}`, import.meta.url), 'utf8'), { context });
+    const identityModule = await readModule('worldbook-identity.js');
+    const chatModule = await readModule('worldbook-chat.js');
+    const queueModule = await readModule('worldbook-write-queue.js');
+    const sharedWriteModule = await readModule('worldbook-shared-write.js');
+    const module = await readModule('worldbook-regex.js');
+    await identityModule.link(() => {});
+    await identityModule.evaluate();
+    await chatModule.link(specifier => {
+        if (specifier === './worldbook-identity.js') return identityModule;
+        throw new Error('Missing fixture module ' + specifier);
+    });
+    await chatModule.evaluate();
+    await queueModule.link(() => {});
+    await queueModule.evaluate();
+    await sharedWriteModule.link(() => {});
+    await sharedWriteModule.evaluate();
+    sharedWriteModule.namespace.installSharedWriteHooks({
+        captureBookDialog: (kind, name) => ({ book: name, kind }),
+        prepareBookForEdit: async ticket => structuredClone(state.books[ticket.book]),
+        bookTicketCurrent: () => true,
+        updateExtensionBook: async (name, update, options = {}) => {
+            if (!state.books[name]) throw new Error('世界书不存在');
+            const next = update(structuredClone(state.books[name]), { ticket: options.ticket });
+            state.books[name] = structuredClone(next);
+            return structuredClone(next);
+        },
+    });
     modules.set('./worldbook-regex-core.js', coreModule);
     modules.set('./worldbook-chat.js', chatModule);
+    modules.set('./worldbook-identity.js', identityModule);
+    modules.set('./worldbook-write-queue.js', queueModule);
+    modules.set('./worldbook-shared-write.js', sharedWriteModule);
     await module.link(specifier => modules.get(specifier));
     await module.evaluate();
     return { state, sync: module.namespace.synchronize, bind: module.namespace.bindGeneratedRegexes, listTargets: module.namespace.listBindingTargets };

@@ -5,12 +5,26 @@ import { readFile } from 'node:fs/promises';
 
 const context = vm.createContext({ crypto, console });
 const moduleSource = name => readFile(new URL(`../${name}`, import.meta.url), 'utf8');
+const identityModule = new vm.SourceTextModule(await moduleSource('worldbook-identity.js'), { context });
 const chatModule = new vm.SourceTextModule(await moduleSource('worldbook-chat.js'), { context });
 const randomModule = new vm.SourceTextModule(await moduleSource('worldbook-random.js'), { context });
+const sharedWriteModule = new vm.SourceTextModule(await moduleSource('worldbook-shared-write.js'), { context });
 const regexModule = new vm.SyntheticModule(['updateBook'], function () {
     this.setExport('updateBook', () => {});
 }, { context });
-await randomModule.link(specifier => specifier === './worldbook-chat.js' ? chatModule : regexModule);
+await identityModule.link(() => {});
+await identityModule.evaluate();
+await sharedWriteModule.link(() => {});
+await sharedWriteModule.evaluate();
+await chatModule.link(specifier => specifier === './worldbook-identity.js' ? identityModule : undefined);
+await chatModule.evaluate();
+await randomModule.link(specifier => {
+    if (specifier === './worldbook-chat.js') return chatModule;
+    if (specifier === './worldbook-regex.js') return regexModule;
+    if (specifier === './worldbook-identity.js') return identityModule;
+    if (specifier === './worldbook-shared-write.js') return sharedWriteModule;
+    throw new Error('Missing fixture module ' + specifier);
+});
 await randomModule.evaluate();
 const { applyRandomGroup, applyWorldbookRuntime, commitWorldbookDraws } = randomModule.namespace;
 const { applyEntryGroup, captureSnapshotState, getBookControl, readSnapshots, snapshotEntryDisabled, storeSnapshot, writeBookControl } = chatModule.namespace;

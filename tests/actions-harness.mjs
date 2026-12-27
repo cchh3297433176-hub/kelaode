@@ -7,7 +7,7 @@ import {
     judgeTarget, parseUid, planEntryDiff, readEntryTags, sameFieldValue, useTags, captureEntry, captureTarget,
 } from '../worldbook-identity.js';
 import {
-    captureRowEvidence, checkStructurePostcondition, groupKeyOf, nextUidOf, planCopyEntry, planCreateEntry,
+    captureRowEvidence, checkStructurePostcondition, createBookUpdatePostcondition, groupKeyOf, nextUidOf, planCopyEntry, planCreateEntry,
     planDeleteEntries, planFieldChanges, planSortGroups, rekeyEntries,
 } from '../worldbook-structure.js';
 
@@ -110,6 +110,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
         judgeTarget,
         captureRowEvidence,
         checkStructurePostcondition,
+        createBookUpdatePostcondition,
         groupKeyOf,
         nextUidOf,
         planCopyEntry,
@@ -272,6 +273,7 @@ export function createActionsHarness({ saveDelayMs = 0, autoLoad = true } = {}) 
         confirmBookUpdate: async () => ({ confirmed: false, updateRegex: false }),
         pickUpdateBook: () => {},
         requestRegexSync: () => {},
+        installSharedWriteHooks: () => {},
         saveBookChecked: async () => {},
         updateBook: async () => {},
         applyKelaodeTheme() {},

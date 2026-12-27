@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 
 const moduleSource = name => readFile(new URL('../' + name, import.meta.url), 'utf8');
-const actual = ['layout-runtime.js','layout-core.js','layout-store.js','layout-permanent.js','worldbook-chat.js','worldbook-random.js'];
+const actual = ['layout-runtime.js','layout-core.js','layout-store.js','layout-permanent.js','worldbook-chat.js','worldbook-random.js','worldbook-identity.js'];
 
 async function fixture() {
     const source={ uid: 4,key:[],keysecondary:[],comment:'Fixture title',content:'No shared source body',constant:true,position:4,depth:5,order:6,role:1,disable:false };
@@ -30,6 +30,12 @@ async function fixture() {
     stub('../../../extensions.js',{getContext:()=>context,extension_settings:settings});
     stub('../../../world-info.js',{world_names:['fixture']});
     stub('../../../../script.js',{saveSettings:async()=>{sends++;if(!failSave)durable=structuredClone(settings);}});
+    stub('./worldbook-shared-write.js',{
+        captureBookDialog:()=>({}),
+        prepareBookForEdit:async()=>{},
+        bookTicketCurrent:()=>true,
+        updateBook:()=>{},
+    });
     stub('./worldbook-regex.js',{
         getBoundWorldbooks:async()=>['fixture'],
         withWorldbookWriteLock:fn=>fn(),

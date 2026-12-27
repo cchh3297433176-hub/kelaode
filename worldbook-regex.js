@@ -4,10 +4,12 @@ import { worldInfoCache, world_names } from '../../../world-info.js';
 import { power_user } from '../../../power-user.js';
 import { SCRIPT_TYPES, getScriptsByType, saveScriptsByType, getCurrentPresetAPI, getCurrentPresetName } from '../../regex/engine.js';
 import { API } from './api.js';
-import { readBookFromDisk, writeBookChecked } from './worldbook-io.js';
+import { writeBookChecked } from './worldbook-io.js';
 import { STATE } from './state.js';
 import { regexWorldbookNames } from './worldbook-chat.js';
 import { OWNER_KEY, readBundle, writeBundle, normalizeRegex, parseRegexImport, isManaged, runtimeCopies, replaceManaged, createRegexId } from './worldbook-regex-core.js';
+import { withWorldbookWriteLock } from './worldbook-write-queue.js';
+import { captureBookDialog, prepareBookForEdit, bookTicketCurrent, updateBook as updateSharedBook } from './worldbook-shared-write.js';
 
 let revision = 0;
 let timer;
@@ -26,6 +28,38 @@ const expandedBooks = new Set();
 function report(error) {
     console.error('[世界书正则]', error);
     toastr.error(error.message, '世界书正则');
+}
+
+function ruleView(rule) {
+    return { id: rule.id, snapshot: JSON.stringify(rule) };
+}
+
+function matchedRule(rules, target, label = '这条正则') {
+    const matches = rules.filter(rule => rule?.id === target?.id);
+    if (matches.length !== 1 || JSON.stringify(matches[0]) !== target.snapshot) {
+        throw new Error(`${label}已在别处被修改或删除，请重新打开`);
+    }
+    return matches[0];
+}
+
+function matchedNeighbor(rules, ruleTarget, neighborTarget) {
+    const current = matchedRule(rules, ruleTarget);
+    const neighbor = matchedRule(rules, neighborTarget, '相邻正则');
+    if (rules.indexOf(current) !== rules.indexOf(neighbor) + 1) {
+        throw new Error('相邻正则已变化，请重新打开');
+    }
+    return [current, neighbor];
+}
+
+function newRuleTarget(rule) {
+    return { id: rule.id, snapshot: JSON.stringify(rule) };
+}
+
+function assertNewRulesAbsent(rules, targets) {
+    const existing = new Set(rules.map(rule => rule.id));
+    if (targets.some(target => existing.has(target.id))) {
+        throw new Error('正则 ID 已存在，请重新打开');
+    }
 }
 
 export async function getBoundWorldbooks() {
@@ -183,8 +217,13 @@ function renderNativePanel() {
             toggle.checked = !script.disabled;
             toggle.onchange = async () => {
                 toggle.disabled = true;
+                const target = ruleView(script);
                 try {
-                    await mutateBook(name, rules => rules.map(rule => rule.id === script.id ? { ...rule, disabled: !toggle.checked } : rule));
+                    const ticket = captureBookDialog('regex-toggle', name, { requireCurrentBook: false });
+                    await mutateBook(name, rules => {
+                        const current = matchedRule(rules, target);
+                        return rules.map(rule => rule === current ? { ...rule, disabled: !toggle.checked } : rule);
+                    }, { ticket });
                 } catch (error) { toggle.checked = !toggle.checked; report(error); }
                 finally { toggle.disabled = false; }
             };
@@ -196,36 +235,27 @@ function renderNativePanel() {
     }
 }
 
-// Serialize writes to avoid one checkbox/edit replacing another in flight.
-let writes = Promise.resolve();
-function queueWrite(operation) {
-    const work = writes.catch(() => {}).then(operation);
-    writes = work;
-    return work;
-}
-
-export { queueWrite as withWorldbookWriteLock };
+export { withWorldbookWriteLock };
 
 export async function saveBookChecked(name, data, options = {}) {
     // 与世界书条目写入共用同一条受检出口：等原生接口返回、看状态、对齐缓存、回读核对
     return writeBookChecked(name, data, options);
 }
 
-export function updateBook(name, update) {
-    return queueWrite(async () => {
-        // 锁内权威读取：快照、随机组、配套正则都只改自己的扩展块，
-        // 不能拿这一页可能过期的缓存当整书基准，否则会把别的页面已落盘的条目改回去
-        const book = await readBookFromDisk(name);
-        if (!book) throw new Error('世界书不存在');
-        const updated = update(book);
-        await saveBookChecked(name, updated);
-        await synchronize().catch(report);
-        return updated;
-    });
+// 快照、随机组、配套正则都走 Actions 的同一把队列与实例核对；
+// 本模块只保留正则自己的规则/邻项校验与锁外同步，不再包第二把锁。
+export function updateBook(name, update, options = {}) {
+    return updateSharedBook(name, update, options);
 }
 
-function mutateBook(name, update) {
-    return updateBook(name, book => writeBundle(book, update(readBundle(book))));
+async function mutateBook(name, update, options = {}) {
+    const updated = await updateBook(name, book => {
+        const rules = readBundle(book);
+        if (typeof options.validate === 'function') options.validate(rules, book);
+        return writeBundle(book, update(rules, book));
+    }, options);
+    if (options.sync !== false) await synchronize().catch(report);
+    return updated;
 }
 
 function dialog(title) {
@@ -239,8 +269,11 @@ function dialog(title) {
     return node;
 }
 
-async function editRule(name, original) {
+async function editRule(name, original, options = {}) {
     const rule = original || normalizeRegex({ scriptName: '新建正则', findRegex: '/待匹配内容/g', placement: [2], markdownOnly: true });
+    const ticket = options.ticket || captureBookDialog('regex-edit', name, { requireCurrentBook: false });
+    const existing = original ? ruleView(original) : null;
+    const fresh = original ? null : newRuleTarget(rule);
     const modal = dialog(rule.scriptName);
     const form = element('form', undefined, 'wbr-form');
     const fields = {};
@@ -273,6 +306,7 @@ async function editRule(name, original) {
     json.value = JSON.stringify({ trimStrings: rule.trimStrings, substituteRegex: rule.substituteRegex, minDepth: rule.minDepth, maxDepth: rule.maxDepth }, null, 2);
     json.setAttribute('aria-label', '高级正则设置 JSON'); advanced.append(json); form.append(advanced);
     const save = element('button', '保存', 'menu_button'); save.type = 'submit'; form.append(save);
+    let savedBook = null;
     form.onsubmit = async event => {
         event.preventDefault(); save.disabled = true;
         try {
@@ -281,13 +315,20 @@ async function editRule(name, original) {
                 minDepth: extra.minDepth, maxDepth: extra.maxDepth,
                 ...Object.fromEntries(Object.entries(fields).map(([key, input]) => [key, input.type === 'checkbox' ? input.checked : input.value])),
                 placement: placement.filter(([, input]) => input.checked).map(([value]) => value) });
-            await mutateBook(name, rules => original ? rules.map(item => item.id === rule.id ? updated : item) : [...rules, updated]);
+            savedBook = await mutateBook(name, rules => {
+                if (existing) {
+                    const current = matchedRule(rules, existing);
+                    return rules.map(item => item === current ? updated : item);
+                }
+                assertNewRulesAbsent(rules, [fresh]);
+                return [...rules, updated];
+            }, { ticket });
             modal.close();
         } catch (error) { report(error); }
         finally { save.disabled = false; }
     };
     modal.append(form);
-    return new Promise(resolve => modal.addEventListener('close', resolve, { once: true }));
+    return new Promise(resolve => modal.addEventListener('close', () => resolve({ savedBook }), { once: true }));
 }
 
 function picker(title) {
@@ -311,7 +352,8 @@ function sourceKey(type) {
     return type;
 }
 
-async function moveExisting(name) {
+async function moveExisting(name, options = {}) {
+    const ticket = options.ticket || captureBookDialog('regex-move', name, { requireCurrentBook: false });
     const modal = picker('移动已有正则');
     const list = element('div', undefined, 'wbr-picker-list');
     const groups = [];
@@ -334,49 +376,56 @@ async function moveExisting(name) {
 
     const close = modal.querySelector('.wbr-toolbar button');
     const hasSelection = () => groups.some(group => group.items.some(({ input }) => input.checked));
+    let movedBook = null;
     const move = button('移到世界书', async () => {
         move.disabled = close.disabled = list.inert = true;
         try {
-            await queueWrite(async () => {
-                let book = await readBookFromDisk(name);
-                if (!book) throw new Error('世界书不存在');
-                for (const { type, key, items } of groups) {
-                    const chosen = items.filter(({ input }) => input.checked);
-                    if (!chosen.length) continue;
-                    const ids = new Set(chosen.map(({ id }) => id));
-                    const getSource = () => {
-                        const current = getScriptsByType(type, { allowedOnly: false });
-                        if (sourceKey(type) !== key || chosen.some(({ id, snapshot }) => {
-                            const matches = current.filter(rule => rule.id === id);
-                            return matches.length !== 1 || JSON.stringify(matches[0]) !== snapshot;
-                        })) throw new Error('原位置的正则已变化，请重新打开弹窗');
-                        return current;
-                    };
-                    getSource();
-                    const added = chosen.map(({ snapshot }) => normalizeRegex({ ...JSON.parse(snapshot), id: createRegexId() }));
-                    const addedIds = new Set(added.map(item => item.id));
-                    const updated = writeBundle(book, [...readBundle(book), ...added]);
-                    await saveBookChecked(name, updated);
+            let wroteTarget = false;
+            for (const { type, key, items } of groups) {
+                const chosen = items.filter(({ input }) => input.checked);
+                if (!chosen.length) continue;
+                const ids = new Set(chosen.map(({ id }) => id));
+                const getSource = () => {
+                    const current = getScriptsByType(type, { allowedOnly: false });
+                    if (sourceKey(type) !== key || chosen.some(({ id, snapshot }) => {
+                        const matches = current.filter(rule => rule.id === id);
+                        return matches.length !== 1 || JSON.stringify(matches[0]) !== snapshot;
+                    })) throw new Error('原位置的正则已变化，请重新打开弹窗');
+                    return current;
+                };
+                getSource();
+                const added = chosen.map(({ snapshot }) => normalizeRegex({ ...JSON.parse(snapshot), id: createRegexId() }));
+                const addedIds = new Set(added.map(item => item.id));
+                // 目标写入走共用链：锁内按最新规则块追加，保留其他页并发新增的无关规则。
+                const updated = await mutateBook(name, rules => {
+                    assertNewRulesAbsent(rules, added.map(newRuleTarget));
+                    return [...rules, ...added];
+                }, { ticket, sync: false });
+                wroteTarget = true;
+                movedBook = updated;
+                try {
+                    const remaining = getSource().filter(rule => !ids.has(rule.id) && !isManaged(rule));
+                    await saveScriptsByType(remaining, type);
+                } catch (error) {
+                    // 补偿只撤销这一次新增的 id，并且只在目标还是原实例时执行；
+                    // 目标换代或写入结果未知（上一步已抛错、不会走到这里）绝不向新实例补偿。
+                    if (!wroteTarget || !bookTicketCurrent(ticket)) {
+                        throw new Error(`迁移源保存失败，目标世界书实例或页面已变化，未执行补偿：${error.message}`);
+                    }
                     try {
-                        const remaining = getSource().filter(rule => !ids.has(rule.id) && !isManaged(rule));
-                        await saveScriptsByType(remaining, type);
-                    } catch (error) {
-                        // 补偿只撤销这次加进去的那几条：重新权威读取，再按 id 过滤，
-                        // 不写回开头那份旧快照，免得连同期别人的改动一起盖掉
-                        const fresh = await readBookFromDisk(name).catch(() => null);
-                        if (fresh) {
-                            const bundle = readBundle(fresh).filter(rule => !addedIds.has(rule.id));
-                            await saveBookChecked(name, writeBundle(fresh, bundle));
-                        }
-                        throw error;
+                        movedBook = await mutateBook(name, rules => rules.filter(rule => !addedIds.has(rule.id)),
+                            { ticket, sync: false });
+                    } catch (compensationError) {
+                        throw new Error(`迁移源保存失败，且目标世界书补偿未完成：${compensationError.message}`);
                     }
-                    book = updated;
-                    for (const { input } of chosen) {
-                        input.checked = false;
-                        input.disabled = true;
-                    }
+                    throw error;
                 }
-            });
+                for (const { input } of chosen) {
+                    input.checked = false;
+                    input.disabled = true;
+                }
+            }
+            if (movedBook) await synchronize().catch(report);
             modal.close();
         } finally {
             close.disabled = list.inert = false;
@@ -388,7 +437,7 @@ async function moveExisting(name) {
     list.onchange = () => { move.disabled = !hasSelection(); };
     modal.addEventListener('cancel', event => { if (list.inert) event.preventDefault(); });
     modal.append(list, pickerFooter(move));
-    return new Promise(resolve => modal.addEventListener('close', resolve, { once: true }));
+    return new Promise(resolve => modal.addEventListener('close', () => resolve({ movedBook }), { once: true }));
 }
 
 export function pickUpdateBook(names, metadata, onSelect) {
@@ -442,42 +491,96 @@ export function confirmBookUpdate(name, filename, hasRegex) {
 
 export async function openManager(name = STATE.currentBookName, ruleId) {
     if (!name) return toastr.warning('请先选择一本世界书');
+    const ticket = captureBookDialog('regex-manager', name, { requireCurrentBook: false });
+    let book;
+    try { book = await prepareBookForEdit(ticket); }
+    catch (error) { report(error); return; }
+    if (!bookTicketCurrent(ticket)) { report(new Error('世界书或页面已变化，请重新打开')); return; }
     if (ruleId) {
-        const book = await getContext().loadWorldInfo(name);
         const rule = readBundle(book).find(item => item.id === ruleId);
-        if (rule) await editRule(name, rule);
+        if (rule) await editRule(name, rule, { ticket });
         return;
     }
     const modal = dialog(`${name} · 配套正则`);
-    await mountRegexManager(modal, name, true);
+    await mountRegexManager(modal, name, true, { ticket, baseline: book });
 }
 
 const mountedEditors = new WeakMap();
-export async function mountRegexManager(host, name, keepHeader = false) {
+export async function mountRegexManager(host, name, keepHeader = false, options = {}) {
     const token = Symbol(name);
     mountedEditors.set(host, token);
     if (!keepHeader) host.replaceChildren();
     if (!name) { host.append(element('p', '请先选择一本世界书')); return; }
+    // 在第一个 await 之前取票据/打开基准（openManager 已准备的直接复用，不重复 GET）。
+    const ticket = options.ticket || captureBookDialog('regex-editor', name, {
+        requireCurrentBook: options.requireCurrentBook === true,
+    });
+    let displayedBook = options.baseline || null;
+    if (!displayedBook) {
+        try { displayedBook = await prepareBookForEdit(ticket); }
+        catch (error) {
+            if (!host.isConnected || mountedEditors.get(host) !== token) return;
+            host.replaceChildren();
+            host.append(element('p', error.message));
+            return;
+        }
+    }
+    if (!host.isConnected || mountedEditors.get(host) !== token) return;
+    if (!bookTicketCurrent(ticket)) {
+        host.replaceChildren();
+        host.append(element('p', '世界书或页面已变化，请重新打开'));
+        return;
+    }
     const toolbar = element('div', undefined, 'wbr-toolbar');
     const list = element('div');
-    async function refresh() {
+    function render() {
         if (!host.isConnected || mountedEditors.get(host) !== token) return;
-        const book = await getContext().loadWorldInfo(name);
-        if (!host.isConnected || mountedEditors.get(host) !== token) return;
-        if (!book) throw new Error('世界书不存在');
-        const rules = readBundle(book);
+        const rules = readBundle(displayedBook);
         list.replaceChildren();
         if (!rules.length) list.append(element('p', '暂无配套正则'));
         rules.forEach((rule, index) => {
             const row = element('div', undefined, 'wbr-rule');
             const label = element('label');
             const toggle = element('input'); toggle.type = 'checkbox'; toggle.checked = !rule.disabled;
-            toggle.onchange = () => mutateBook(name, items => items.map(item => item.id === rule.id ? { ...item, disabled: !toggle.checked } : item)).then(refresh).catch(error => { toggle.checked = !toggle.checked; report(error); });
+            const target = ruleView(rule);
+            toggle.onchange = () => {
+                const enabled = toggle.checked;
+                mutateBook(name, items => {
+                    const current = matchedRule(items, target);
+                    return items.map(item => item === current ? { ...item, disabled: !enabled } : item);
+                }, { ticket }).then(updated => {
+                    displayedBook = updated;
+                    render();
+                }).catch(error => { toggle.checked = !toggle.checked; report(error); });
+            };
             label.append(toggle, document.createTextNode(rule.scriptName));
+            const neighbor = index > 0 ? ruleView(rules[index - 1]) : null;
             row.append(label,
-                button('编辑', async () => { await editRule(name, rule); await refresh(); }),
-                button('↑', async () => { await mutateBook(name, items => { if (index > 0) [items[index - 1], items[index]] = [items[index], items[index - 1]]; return items; }); await refresh(); }),
-                button('移除', async () => { if (!confirm(`移除配套正则「${rule.scriptName}」？`)) return; await mutateBook(name, items => items.filter(item => item.id !== rule.id)); await refresh(); }));
+                button('编辑', async () => {
+                    const result = await editRule(name, rule, { ticket });
+                    if (result?.savedBook) { displayedBook = result.savedBook; render(); }
+                }),
+                button('↑', async () => {
+                    if (!neighbor) return;
+                    const updated = await mutateBook(name, items => {
+                        const [current, previous] = matchedNeighbor(items, target, neighbor);
+                        const at = items.indexOf(current);
+                        const before = items.indexOf(previous);
+                        [items[before], items[at]] = [items[at], items[before]];
+                        return items;
+                    }, { ticket });
+                    displayedBook = updated;
+                    render();
+                }),
+                button('移除', async () => {
+                    if (!confirm(`移除配套正则「${rule.scriptName}」？`)) return;
+                    const updated = await mutateBook(name, items => {
+                        const current = matchedRule(items, target);
+                        return items.filter(item => item.id !== current.id);
+                    }, { ticket });
+                    displayedBook = updated;
+                    render();
+                }));
             list.append(row);
         });
     }
@@ -486,13 +589,27 @@ export async function mountRegexManager(host, name, keepHeader = false) {
         try {
             const rules = [];
             for (const input of file.files) rules.push(...parseRegexImport(JSON.parse(await input.text())).map(rule => ({ ...rule, id: createRegexId() })));
-            await mutateBook(name, items => [...items, ...rules]); await refresh();
+            if (!rules.length) return;
+            const targets = rules.map(newRuleTarget);
+            const updated = await mutateBook(name, items => {
+                assertNewRulesAbsent(items, targets);
+                return [...items, ...rules];
+            }, { ticket });
+            displayedBook = updated;
+            render();
         } catch (error) { report(error); }
         finally { file.value = ''; }
     };
-    toolbar.append(button('新建', async () => { await editRule(name); await refresh(); }), button('导入', () => file.click()),
-        button('移动已有', async () => { await moveExisting(name); await refresh(); }));
-    host.append(toolbar, file, list); await refresh();
+    toolbar.append(button('新建', async () => {
+        const result = await editRule(name, null, { ticket });
+        if (result?.savedBook) { displayedBook = result.savedBook; render(); }
+    }), button('导入', () => file.click()),
+        button('移动已有', async () => {
+            const result = await moveExisting(name, { ticket });
+            if (result?.movedBook) { displayedBook = result.movedBook; render(); }
+        }));
+    host.append(toolbar, file, list);
+    render();
 }
 
 export async function listBindingTargets() {
@@ -502,9 +619,13 @@ export async function listBindingTargets() {
 
 export async function bindGeneratedRegexes(name, inputs) {
     if (!Array.isArray(inputs) || !inputs.length) throw new Error('没有可绑定的正则');
+    const ticket = captureBookDialog('regex-bind', name, { requireCurrentBook: false });
     if (!(await API.getAllBookNames()).includes(name)) throw new Error('目标世界书已删除，请重新选择');
     const copies = inputs.map(item => normalizeRegex({ ...item, id: createRegexId() }));
-    await mutateBook(name, rules => [...rules, ...copies]);
+    await mutateBook(name, rules => {
+        assertNewRulesAbsent(rules, copies.map(newRuleTarget));
+        return [...rules, ...copies];
+    }, { ticket });
     return { book: name, count: copies.length };
 }
 

@@ -14,8 +14,9 @@ import { applySessionWrites, buildSessionPatch, verifySessionPatch } from './wor
 import { TokenStats } from './worldbook-tokens.js';
 import { BUNDLE_KEY, importWorldbook, readBundle, writeBundle } from './worldbook-regex-core.js';
 import { ENTRY_TAG, captureEntry, captureTarget, entryFingerprint, entrySnapshot, indexBook, isSuspectedReplacement, stableStringify } from './worldbook-identity.js';
-import { checkStructurePostcondition, groupKeyOf, planCopyEntry, planCreateEntry, planDeleteEntries, planFieldChanges, planSortGroups, rekeyEntries } from './worldbook-structure.js';
+import { checkStructurePostcondition, createBookUpdatePostcondition, groupKeyOf, planCopyEntry, planCreateEntry, planDeleteEntries, planFieldChanges, planSortGroups, rekeyEntries } from './worldbook-structure.js';
 import { confirmBookUpdate, pickUpdateBook, requestRegexSync, withWorldbookWriteLock } from './worldbook-regex.js';
+import { installSharedWriteHooks } from './worldbook-shared-write.js';
 
 import { applyKelaodeTheme, resolveKelaodeTheme } from './worldbook-theme.js';
 
@@ -67,6 +68,61 @@ function dropPendingNewCopiesFor(book) {
     }
 }
 let structureOpSeq = 0;
+
+// 扩展写入口（快照/随机组/配套正则）的同步票据：书实例、会话实例、页面上下文都冻结在这里。
+// 独立编辑入口可能操作的不是编辑页当前书，因此默认不要求 currentBookName 相同；
+// 只有从编辑页当前书发起的入口才带 requireCurrentBook。
+function captureBookDialogTicket(kind, name, { requireCurrentBook = false } = {}) {
+    if (!name) return null;
+    const context = getContext();
+    const session = sessions.get(name) || null;
+    return {
+        opId: ++structureOpSeq,
+        kind: kind || 'extension-update',
+        book: name,
+        incarnation: incarnationOf(name),
+        instanceId: session?.instanceId ?? null,
+        sessionId: session?.instanceId ?? null,
+        epoch: contextEpoch,
+        charId: context?.characterId ?? null,
+        groupId: context?.groupId ?? null,
+        chatId: context?.chatId ?? null,
+        chatMetadata: context?.chatMetadata ?? null,
+        requireCurrentBook: !!requireCurrentBook,
+        intentId: requireCurrentBook ? STATE.loadIntentId : null,
+    };
+}
+
+function bookInstanceIsCurrent(ticket) {
+    return !!ticket?.book && !deletedBooks.has(ticket.book)
+        && incarnationOf(ticket.book) === ticket.incarnation;
+}
+
+function bookTicketIsCurrent(ticket) {
+    if (!bookInstanceIsCurrent(ticket)) return false;
+    if (contextEpoch !== ticket.epoch) return false;
+    const context = getContext();
+    if ((context?.characterId ?? null) !== ticket.charId || (context?.groupId ?? null) !== ticket.groupId
+        || (context?.chatId ?? null) !== ticket.chatId) return false;
+    if (ticket.chatMetadata !== undefined && (context?.chatMetadata ?? null) !== ticket.chatMetadata) return false;
+    const boundSession = ticket.sessionId ?? ticket.instanceId;
+    if (boundSession != null) {
+        const session = sessions.get(ticket.book);
+        if (!session || session.instanceId !== boundSession || session.incarnation !== ticket.incarnation) return false;
+    }
+    if (ticket.requireCurrentBook) {
+        if (STATE.currentBookName !== ticket.book) return false;
+        if (ticket.intentId != null && STATE.loadIntentId !== ticket.intentId) return false;
+    }
+    return true;
+}
+
+function extensionWriteError(message, code = 'stale-ticket') {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+}
+
 
 /** 当前面板里实际显示的那本书的列表；只有同书实例、同加载意图且仍持有写权时才拿来重建观测。 */
 function activeEntriesFor(book) {
@@ -689,6 +745,246 @@ export const Actions = {
         if (newer) return { data: newer, fresh: false };
         return null;
     },
+
+    // ---------- R9-B3：弹窗/扩展写入口的共用保存链 ----------
+
+    captureBookDialog(kind, name, options = {}) {
+        return captureBookDialogTicket(kind, name, options);
+    },
+
+    bookTicketCurrent(ticket) {
+        return bookTicketIsCurrent(ticket);
+    },
+
+    /**
+     * 建立弹窗打开基准：先等这本书自己的待写，再用一次权威读拿盘面。
+     * 不使用宿主缓存兜底，不把别的书的在途写算进来；读被接受后才刷新会话与宿主缓存。
+     */
+    async prepareBookForEdit(ticket) {
+        const stale = message => extensionWriteError(message, 'stale-ticket');
+        if (!bookTicketIsCurrent(ticket)) throw stale('世界书或页面已变化，请重新打开');
+        const book = ticket.book;
+        const existing = sessions.get(book);
+        if (existing) {
+            try {
+                await this.flushBookSession(book, { waitForInflight: true });
+            } catch {
+                throw extensionWriteError('条目尚未保存，操作已取消', 'flush');
+            }
+            if (!bookTicketIsCurrent(ticket)) throw stale('世界书或页面已变化，请重新打开');
+            const afterFlush = sessions.get(book);
+            if (!afterFlush || (existing.instanceId && afterFlush.instanceId !== existing.instanceId)) {
+                throw stale('世界书会话已更换，请重新打开');
+            }
+        }
+        const afterWait = sessions.get(book);
+        if (afterWait) {
+            if (afterWait.state === 'unverified') {
+                throw extensionWriteError('上一笔保存结果未确认，请刷新核对后再操作', 'unverified');
+            }
+            if (afterWait.state === 'failed' || afterWait.state === 'orphan'
+                || afterWait.intentCount() > 0 || afterWait.batch) {
+                throw extensionWriteError('条目尚未保存，操作已取消', 'dirty');
+            }
+        }
+        const read = await readBookFromDiskResult(book, { syncCache: false });
+        if (!bookTicketIsCurrent(ticket)) throw stale('世界书或页面已变化，请重新打开');
+        if (read.status === 'missing') {
+            this.markBookDeleted(book);
+            throw extensionWriteError('世界书不存在', 'missing');
+        }
+        if (read.status === 'error') {
+            throw extensionWriteError(`无法读取世界书：${read.error || '读取失败'}`, 'read');
+        }
+        const session = sessions.get(book) || this.sessionFor(book);
+        if (session.incarnation !== ticket.incarnation) throw stale('世界书已更换，请重新打开');
+        if (session.state === 'unverified') {
+            throw extensionWriteError('上一笔保存结果未确认，请刷新核对后再操作', 'unverified');
+        }
+        if (session.state === 'failed' || session.state === 'orphan'
+            || session.intentCount() > 0 || session.batch) {
+            throw extensionWriteError('条目尚未保存，操作已取消', 'dirty');
+        }
+        const token = session.beginRead();
+        if (!session.observe(read.data, token)) throw stale('世界书或页面已变化，请重新打开');
+        if (!bookTicketIsCurrent(ticket) && (ticket.sessionId ?? ticket.instanceId) != null) {
+            throw stale('世界书会话已更换，请重新打开');
+        }
+        // 第一次建立会话时把会话实例号补进票据；之后同名重建/回收重开都能识别。
+        if (ticket.sessionId == null) ticket.sessionId = session.instanceId;
+        if (!bookTicketIsCurrent(ticket)) throw stale('世界书或页面已变化，请重新打开');
+        if (session.intentCount() > 0 || session.batch || session.state === 'failed' || session.state === 'unverified') {
+            throw extensionWriteError('条目尚未保存，请稍后重试', 'dirty');
+        }
+        acceptBookSnapshot(book, read.data);
+        if (book === STATE.currentBookName) {
+            try { this.syncSessionPanel(session); } catch (error) {
+                logger.warn('打开弹窗前同步面板失败', { error: String(error?.message || error) });
+            }
+        }
+        return read.data;
+    },
+
+    /**
+     * 快照/随机组/配套正则共用的保存链：
+     * 同步票据 → 等本书待写（锁外）→ 未确认核对 → 锁内新读与更新/写前复核/只读回读 → 锁外发布。
+     * 不自动重放；失败或未确认都抛错，由调用方保留弹窗里的选择与草稿。
+     */
+    async updateExtensionBook(name, update, options = {}) {
+        if (!name || typeof update !== 'function') throw new Error('世界书更新参数无效');
+        const ticket = options.ticket
+            || this.captureBookDialog(options.kind || 'extension-update', name, {
+                requireCurrentBook: !!options.requireCurrentBook,
+            });
+        if (!ticket || ticket.book !== name) throw extensionWriteError('世界书已变化，请重新打开');
+        const assertTicket = (message = '世界书或页面已变化，请重新打开') => {
+            if (!bookTicketIsCurrent(ticket)) throw extensionWriteError(message, 'stale-ticket');
+        };
+        const assertSessionReady = () => {
+            const session = sessions.get(name);
+            if (!session) return;
+            if (session.incarnation !== ticket.incarnation) {
+                throw extensionWriteError('世界书已更换，请重新打开', 'stale-ticket');
+            }
+            const bound = ticket.sessionId ?? ticket.instanceId;
+            if (bound != null && session.instanceId !== bound) {
+                throw extensionWriteError('世界书会话已更换，请重新打开', 'stale-ticket');
+            }
+            if (session.state === 'unverified') {
+                throw extensionWriteError('上一笔保存结果未确认，请刷新核对后再操作', 'unverified');
+            }
+            if (session.state === 'failed' || session.state === 'orphan' || session.batch) {
+                throw extensionWriteError('条目尚未保存，操作已取消', 'dirty');
+            }
+            if (session.intentCount() > 0) {
+                throw extensionWriteError('条目尚未保存，操作已取消', 'dirty');
+            }
+        };
+        assertTicket();
+        if (options.wait !== false) {
+            if (sessions.get(name)) {
+                try {
+                    await this.flushBookSession(name, { waitForInflight: true });
+                } catch {
+                    throw extensionWriteError('条目尚未保存，操作已取消', 'flush');
+                }
+            }
+            assertTicket();
+            assertSessionReady();
+        }
+        // 一次实际保存分配一个写操作号：同一弹窗里的多次修改各自通知、各自核对，不共用去重键。
+        const writeId = ++structureOpSeq;
+        let outcome;
+        try {
+            outcome = await withWorldbookWriteLock(async () => {
+                assertTicket('世界书或页面已变化，操作已取消');
+                // 同书上一次操作结果未知：先在这把锁里只读核对；证据不足就不写。
+                const pendingCheck = await this.checkPendingStructureLocked(name);
+                if (!pendingCheck.ok) {
+                    throw extensionWriteError('上一次操作结果仍未确认，请刷新核对后再继续', 'unconfirmed');
+                }
+                const read = await readBookFromDiskResult(name, { syncCache: false });
+                assertTicket('世界书或页面已变化，操作已取消');
+                if (read.status === 'missing') return { status: 'missing' };
+                if (read.status === 'error') {
+                    throw extensionWriteError(`无法读取世界书：${read.error || '读取失败'}`, 'read');
+                }
+                const disk = read.data;
+                assertSessionReady();
+                const next = update(disk, { ticket, opId: ticket.opId });
+                if (!next || typeof next !== 'object' || Array.isArray(next) || typeof next.then === 'function') {
+                    throw new Error('世界书更新结果无效');
+                }
+                if (stableStringify(next) === stableStringify(disk)) {
+                    return { status: 'none', disk, next: disk };
+                }
+                const pending = createBookUpdatePostcondition(disk, next);
+                // 紧贴 POST 前再只读一次：GET 返回后、计划期间外页是否已改动整书盘面。
+                const recheck = await readBookFromDiskResult(name, { syncCache: false });
+                assertTicket('世界书或页面已变化，操作已取消');
+                if (recheck.status === 'missing') return { status: 'missing' };
+                if (recheck.status === 'error') {
+                    throw extensionWriteError(`无法读取世界书：${recheck.error || '读取失败'}`, 'read');
+                }
+                if (stableStringify(recheck.data) !== stableStringify(disk)) {
+                    throw extensionWriteError('世界书在保存前被改动，请重新打开后再试', 'changed');
+                }
+                assertSessionReady();
+                const posted = await postBook(name, next);
+                if (posted.status === 'sent') {
+                    let back = null;
+                    try { back = await readBookFromDiskResult(name, { syncCache: false }); } catch { /* 未确认 */ }
+                    if (back?.status === 'ok' && checkStructurePostcondition(pending, back.data) === 'applied') {
+                        return { status: 'written', disk: back.data, next };
+                    }
+                    unconfirmedStructure.set(name, {
+                        opId: writeId, kind: 'book-update', pending,
+                        baselineStable: stableStringify(disk),
+                    });
+                    return { status: 'posted-unverified' };
+                }
+                if (posted.status === 'failed') {
+                    throw extensionWriteError(`保存世界书失败（HTTP ${posted.httpStatus}）`, 'post-failed');
+                }
+                if (posted.status === 'not-sent') {
+                    throw extensionWriteError('保存请求未发送', 'not-sent');
+                }
+                // 超时/断线：可能已落盘，只读核对；绝不自动重发。
+                let back = null;
+                try { back = await readBookFromDiskResult(name, { syncCache: false }); } catch { /* 未确认 */ }
+                if (back?.status === 'ok' && checkStructurePostcondition(pending, back.data) === 'applied') {
+                    return { status: 'written', disk: back.data, next };
+                }
+                unconfirmedStructure.set(name, {
+                    opId: writeId, kind: 'book-update', pending,
+                    baselineStable: stableStringify(disk),
+                });
+                return { status: 'unconfirmed' };
+            });
+        } catch (error) {
+            throw error;
+        }
+        if (outcome.status === 'missing') {
+            this.markBookDeleted(name);
+            throw extensionWriteError('世界书不存在', 'missing');
+        }
+        if (outcome.status === 'unconfirmed' || outcome.status === 'posted-unverified') {
+            toastr.warning('保存结果未确认，修改已保留；请刷新核对后再继续');
+            throw extensionWriteError('保存结果未确认，修改已保留；请刷新核对后再继续', 'unconfirmed');
+        }
+        if (!bookInstanceIsCurrent(ticket)) {
+            throw extensionWriteError('这本书已被替换，操作结果未应用到当前世界书', 'replaced');
+        }
+        // 锁外发布：只把已验证的快照交给同一个书实例；通知按 opId 只发一次。
+        let session = sessions.get(name);
+        if (!session) session = this.sessionFor(name);
+        let latest = outcome.disk;
+        if (session && session.incarnation === ticket.incarnation && session.state !== 'orphan') {
+            const token = session.beginRead();
+            if (session.observe(outcome.disk, token)) latest = session.lastAcceptedData() || latest;
+        }
+        acceptBookSnapshot(name, latest);
+        if (outcome.status === 'written') {
+            const current = sessions.get(name);
+            try {
+                await notifyBookUpdated(name, latest, {
+                    incarnation: incarnationOf(name),
+                    instanceId: current?.instanceId ?? 0,
+                    batchId: 'extension-' + writeId,
+                });
+            } catch (error) {
+                logger.warn('扩展保存通知失败', { error: String(error?.message || error) });
+            }
+        }
+        const after = sessions.get(name);
+        if (after && after.book === STATE.currentBookName && after.state !== 'orphan') {
+            try { this.syncSessionPanel(after); } catch (error) {
+                logger.warn('扩展保存后面板同步失败', { error: String(error?.message || error) });
+            }
+        }
+        return outcome.next || outcome.disk;
+    },
+
 
     /**
      * 把已确认落盘、又不在本批意图里的字段差量同步到面板：
@@ -3749,3 +4045,11 @@ export const Actions = {
         }
     }
 };
+
+// 扩展模块只通过 worldbook-shared-write.js 调回这一套实现，不持有第二把锁。
+installSharedWriteHooks({
+    captureBookDialog: (kind, name, options) => Actions.captureBookDialog(kind, name, options),
+    prepareBookForEdit: ticket => Actions.prepareBookForEdit(ticket),
+    bookTicketCurrent: ticket => Actions.bookTicketCurrent(ticket),
+    updateExtensionBook: (name, update, options) => Actions.updateExtensionBook(name, update, options),
+});
