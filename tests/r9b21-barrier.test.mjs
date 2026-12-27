@@ -3,7 +3,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSessionHarness, entry, tick } from './session-harness.mjs';
-import { createActionsHarness, entry as legacyEntry, loadNow as loadLegacy, tick as legacyTick } from './actions-harness.mjs';
 import { ENTRY_TAG } from '../worldbook-identity.js';
 import { EntryWrites } from '../worldbook-write-guard.js';
 
@@ -531,25 +530,26 @@ test('B2.1 正常路径：新建导入与带正则选择的覆盖导入仍成功
     }
 });
 
-test('B2.1 旧引擎：自身待写落盘后正常删除/改名，不被误判外部改动', async () => {
-    const hDelete = createActionsHarness({ saveDelayMs: 0 });
-    hDelete.seed('A', [legacyEntry(0, 'old'), legacyEntry(1, 'keep')]);
-    await loadLegacy(hDelete, 'A');
+test('B2.1 自身待写落盘后正常删除/改名，不被误判外部改动', async () => {
+    const hDelete = createSessionHarness();
+    hDelete.seed('A', [entry(0, 'old'), entry(1, 'keep')]);
+    await hDelete.loadNow('A');
     hDelete.Actions.updateEntry(0, e => { e.content = 'DRAFT'; });
     const removed = await hDelete.Actions.deleteBookWithBarrier('A');
-    assert.equal(removed.ok, true, '旧引擎有自己待写时删除仍成功');
+    assert.equal(removed.ok, true, '有自己待写时删除仍成功');
     assert.equal(hDelete.disk.has('A'), false);
-    assert.equal(hDelete.diffs.length, 1, '删除前把自己的草稿落盘一次');
-    assert.equal(hDelete.diffs[0].after.find(e => Number(e.uid) === 0).content, 'DRAFT');
+    assert.equal(hDelete.posts.length, 1, '删除前把自己的草稿落盘一次');
+    assert.equal(hDelete.posts[0].data.entries['0'].content, 'DRAFT');
+    assert.equal(hDelete.diskEntries('A'), null);
     assert.equal(EntryWrites.isReserved('A'), false);
 
-    const hRename = createActionsHarness({ saveDelayMs: 0 });
-    hRename.seed('A', [legacyEntry(0, 'old'), legacyEntry(1, 'keep')]);
-    await loadLegacy(hRename, 'A');
+    const hRename = createSessionHarness();
+    hRename.seed('A', [entry(0, 'old'), entry(1, 'keep')]);
+    await hRename.loadNow('A');
     hRename.Actions.updateEntry(0, e => { e.content = 'DRAFT'; });
     await hRename.Actions.actionRename();
-    assert.equal(hRename.disk.has('A'), false, '旧引擎改名成功');
+    assert.equal(hRename.disk.has('A'), false, '改名成功');
     assert.equal(hRename.disk.has('X'), true);
-    assert.equal(hRename.disk.get('X').find(e => Number(e.uid) === 0).content, 'DRAFT');
+    assert.equal(hRename.byUid('X', 0).content, 'DRAFT');
     assert.equal(EntryWrites.isReserved('A'), false);
 });

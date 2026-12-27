@@ -235,3 +235,14 @@ test('通知在写锁之外发布：监听器重入同一队列不会死锁；�
     assert.equal(h.posts.length, 1);
     assert.equal(h.notifications.length, 1);
 });
+
+test('生产只保留按书会话写入路径：没有 legacy 开关或运行时切换方法', async () => {
+    const h = await setupA();
+    assert.equal(h.Actions.engineName(), 'session');
+    assert.equal(h.Actions.setEngine, undefined);
+    h.Actions.updateEntry(1, item => { item.content = 'session-only'; });
+    await h.Actions.flushPendingSave();
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.posts[0].data.entries['1'].content, 'session-only');
+    assert.equal(h.byUid('A', 1).content, 'session-only');
+});

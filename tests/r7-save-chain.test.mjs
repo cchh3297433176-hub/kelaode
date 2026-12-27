@@ -1,8 +1,8 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
-import { createActionsHarness, entry, tick, loadNow } from './actions-harness.mjs';
+import { createSessionHarness, entry } from './session-harness.mjs';
 import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags } from '../worldbook-identity.js';
 
 // R7：
@@ -13,85 +13,91 @@ import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEn
 
 async function readA(h) {
     h.seed('A', [entry(0, 'A-0'), entry(1, 'A-1')]);
-    await loadNow(h, 'A');
+    await h.loadNow('A');
 }
 
 test('首笔保存失败后继续编辑，重试一次把两笔都写进去', async () => {
-    const h = createActionsHarness();
+    const h = createSessionHarness();
     await readA(h);
 
     h.Actions.updateEntry(0, e => { e.content = 'first'; });
-    h.failSaves(true);
-    await assert.rejects(() => h.Actions.flushPendingSave(), /disk full/);
+    h.failPost = () => 'fail';
+    await assert.rejects(() => h.Actions.flushPendingSave(), /HTTP 500/);
     assert.equal(h.Actions.hasPendingSave(), true, '失败后编辑仍留着');
-    assert.equal(h.Actions.pendingSaveState()[0].status, 'failed');
+    assert.equal(h.Actions.pendingSaveState()[0].state, 'failed');
 
     // 失败期间继续编辑第二条
     h.Actions.updateEntry(1, e => { e.content = 'second'; });
-    h.failSaves(false);
+    h.failPost = null;
     await h.Actions.flushPendingSave();
 
-    assert.equal(h.diskEntries('A')[0].content, 'first', '首笔必须补上');
-    assert.equal(h.diskEntries('A')[1].content, 'second');
+    assert.equal(h.byUid('A', 0).content, 'first', '首笔必须补上');
+    assert.equal(h.byUid('A', 1).content, 'second');
     assert.equal(h.Actions.hasPendingSave(), false, '确认落盘后才清记录');
 });
 
 test('失败后基线不被后续编辑替换：第一次基线仍用于重试', async () => {
-    const h = createActionsHarness();
+    const h = createSessionHarness();
     await readA(h);
     h.Actions.updateEntry(0, e => { e.content = 'first'; });
-    h.failSaves(true);
+    h.failPost = () => 'fail';
     await assert.rejects(() => h.Actions.flushPendingSave());
-    const failed = h.diffs[0];
 
     h.Actions.updateEntry(0, e => { e.content = 'first-again'; });   // 同一字段再改
-    h.failSaves(false);
+    h.failPost = null;
     await h.Actions.flushPendingSave();
 
-    const retried = h.diffs.at(-1);
-    assert.equal(retried.before.find(e => e.uid === 0).content, failed.before.find(e => e.uid === 0).content,
-        '重试仍以首次基线为准');
-    assert.equal(h.diskEntries('A')[0].content, 'first-again');
+    assert.equal(h.byUid('A', 0).content, 'first-again');
+    assert.equal(h.Actions.hasPendingSave(), false);
+    assert.deepEqual(h.Actions.conflictsState(), [], '失败重试不污染起点，也不产生假冲突');
 });
 
 test('保存失败时 hasPendingSave 为真，成功后才为假', async () => {
-    const h = createActionsHarness();
+    const h = createSessionHarness();
     await readA(h);
     h.Actions.updateEntry(0, e => { e.content = 'x'; });
-    h.failSaves(true);
+    h.failPost = () => 'fail';
     await assert.rejects(() => h.Actions.flushPendingSave());
     assert.equal(h.Actions.hasPendingSave(), true);
-    h.failSaves(false);
-    await h.Actions.flushPendingSave();
+    h.failPost = null;
+    await h.Actions.flushBookSession('A', { waitForInflight: true });
     assert.equal(h.Actions.hasPendingSave(), false);
 });
 
 test('排序部分冲突：返回 partial 并按落盘结果重载', async () => {
-    const h = createActionsHarness();
+    const h = createSessionHarness();
     await readA(h);
-    h.stubNextDiff({ ok: true, changed: 1, changedUids: [0], conflicts: [{ uid: 1, fields: ['order'] }] });
-    const outcome = await h.Actions.sortByPriority();
-    assert.equal(h.warnings.some(text => /已有外部修改|部分/.test(text)), true, '要提示部分写入');
+    // 面板/证据还是旧的，UID1 在盘上被外页改过：只写 UID0，UID1 冲突不写。
+    h.setDiskEntry('A', 1, { content: 'external-change' });
+    const outcome = await h.Actions.batchSetExcludeRecursion([0, 1], true);
+    assert.equal(outcome.status, 'partial');
+    assert.equal(h.warnings.some(text => /已保存|已有外部修改/.test(text)), true, '要提示部分写入');
     assert.equal(h.Actions.hasPendingSave(), false);
-    assert.equal(typeof outcome, 'boolean');
+    assert.equal(h.byUid('A', 0).excludeRecursion, true);
+    assert.equal(h.byUid('A', 1).excludeRecursion, undefined);
+    assert.equal(h.byUid('A', 1).content, 'external-change');
 });
 
 test('排序全部成功：返回 ok，不报冲突', async () => {
-    const h = createActionsHarness();
+    const h = createSessionHarness();
     await readA(h);
-    h.stubNextDiff({ ok: true, changed: 2, changedUids: [0, 1], conflicts: [] });
-    const outcome = await h.Actions.sortByPriority();
-    assert.equal(outcome, true);
+    const outcome = await h.Actions.batchSetExcludeRecursion([0, 1], true);
+    assert.equal(outcome.status, 'ok');
     assert.equal(h.warnings.length, 0);
+    assert.equal(h.byUid('A', 0).excludeRecursion, true);
+    assert.equal(h.byUid('A', 1).excludeRecursion, true);
 });
 
 test('批量冲突：返回 conflict，且不抛错、按磁盘重载', async () => {
-    const h = createActionsHarness();
+    const h = createSessionHarness();
     await readA(h);
-    h.stubNextDiff({ ok: true, changed: 0, changedUids: [], conflicts: [{ uid: 1, fields: [], deleted: true }] });
+    h.setDiskEntry('A', 0, { content: 'external-0' });
+    h.setDiskEntry('A', 1, { content: 'external-1' });
     const outcome = await h.Actions.batchSetExcludeRecursion([0, 1], true);
     assert.equal(outcome.status, 'conflict');
     assert.equal(h.warnings.some(text => /外部修改|删除|未写入/.test(text)), true);
+    assert.equal(h.byUid('A', 0).excludeRecursion, undefined);
+    assert.equal(h.byUid('A', 1).excludeRecursion, undefined);
 });
 
 test('API：双无标且整条变化时不再按字段放行，普通字段也一起拒', async () => {

@@ -36,7 +36,7 @@ import {
 // 会话引擎（默认路径）的集成 harness：
 // 直接跑真实的 actions.js + worldbook-session.js + worldbook-session-writer.js，
 // 只把宿主换成可控的内存「服务器」：真实 GET/POST 语义、可挂起、可注入失败、可模拟响应丢失。
-// 不 stub buildSessionPatch 之类的被测逻辑，也不替换 legacy 测试的 harness。
+// 不 stub buildSessionPatch 之类的被测逻辑；legacy 引擎移除后，原旧路径用例也已迁到这里。
 
 const source = await readFile(new URL('../actions.js', import.meta.url), 'utf8');
 const stripped = source.replace(/^import[\s\S]*?from\s+['"][^'"]+['"];?\r?\n/gm, '').replace(/^export /gm, '');
@@ -94,6 +94,8 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
     const toasts = [];
     const lockViolations = [];
     const eventListeners = new Map();
+    const tokenState = { current: { id: 1 } };
+    const tokenBegins = [];
 
     const h = {
         autoLoad: true,
@@ -108,6 +110,8 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         errors,
         toasts,
         lockViolations,
+        tokenState,
+        tokenBegins,
         beforeGet: null,        // async (name, snapshot) => void
         beforePost: null,       // async (name, data) => undefined | 'fail' | 'unknown-applied' | 'unknown-not-applied'
         afterPost: null,        // async (name, data) => void，落盘后、核对前注入外部改动
@@ -331,9 +335,13 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         planCopyEntry,
         planFieldChanges,
         TokenStats: {
-            beginLoad: () => ({}),
-            activeLoad: () => ({}),
-            cancelLoad() {},
+            beginLoad: (identity, options) => {
+                tokenState.current = { identity, options };
+                tokenBegins.push({ identity, options });
+                return tokenState.current;
+            },
+            activeLoad: () => tokenState.current,
+            cancelLoad() { tokenState.current = null; },
             ensure() {},
             entryLabel: () => '待计算',
             subscribe: () => () => {},
@@ -426,7 +434,8 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
             const shown = h.controls.get(Number(uid));
             return shown ? clone(shown[field]) : undefined;
         },
+        depthNow: () => lockDepth,
+        onNotify(fn) { eventSource.on('worldinfo-updated', fn); },
     });
-    h.Actions.setEngine('session');
     return h;
 }

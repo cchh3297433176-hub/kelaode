@@ -1,8 +1,8 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
-import { createActionsHarness, entry, tick, loadNow } from './actions-harness.mjs';
+import { createSessionHarness, entry, tick } from './session-harness.mjs';
 import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEntryDiff, readEntryTags } from '../worldbook-identity.js';
 
 // R8：
@@ -14,105 +14,131 @@ import { ENTRY_TAG, ENTRY_TAGS_KEY, entryFingerprint, freshTag, parseUid, planEn
 
 async function readA(h) {
     h.seed('A', [entry(0, 'A-0'), entry(1, 'A-1')]);
-    await loadNow(h, 'A');
+    await h.loadNow('A');
 }
 
 test('在第一笔在途时继续编辑，写完后按确认内容重放（A→B→C）', async () => {
-    const h = createActionsHarness({ saveDelayMs: 30 });
+    const h = createSessionHarness();
     await readA(h);
 
+    const gate = h.deferred();
+    let held = false;
+    h.beforePost = async name => {
+        if (name === 'A' && !held) { held = true; await gate.promise; }
+    };
     h.Actions.updateEntry(0, e => { e.content = 'B'; });
     const inflight = h.Actions.flushPendingSave();
-    h.Actions.updateEntry(0, e => { e.content = 'C'; });   // 第一笔还没回来
+    await tick(10);
+    h.Actions.updateEntry(0, e => { e.content = 'C'; });
+    gate.resolve();
     await inflight;
-    await h.Actions.flushPendingSave();                      // 补写的第二轮（真实环境由 250ms 重试或防抖触发）
+    await h.Actions.flushPendingSave();
 
-    assert.equal(h.diskEntries('A')[0].content, 'C', '最后输入的 C 必须落盘');
+    assert.equal(h.byUid('A', 0).content, 'C', '最后输入的 C 必须落盘');
     assert.equal(h.Actions.hasPendingSave(), false, '两轮都结算后不该留待写');
-    // 第二轮必须从「已确认的 B」出发，而不是从最初的 A-0 出发
-    const second = h.diffs.at(-1);
-    assert.equal(second.before.find(e => e.uid === 0).content, 'B', '第二轮基线应是刚写成的 B');
+    assert.equal(h.posts.length, 2, '真实发出两次写入');
+    assert.equal(h.posts[0].data.entries['0'].content, 'B');
+    assert.equal(h.posts[1].data.entries['0'].content, 'C');
 });
 
 test('改回原值也要真的写一次（A→B→A）', async () => {
-    const h = createActionsHarness({ saveDelayMs: 30 });
+    const h = createSessionHarness();
     await readA(h);
 
+    const gate = h.deferred();
+    let held = false;
+    h.beforePost = async name => {
+        if (name === 'A' && !held) { held = true; await gate.promise; }
+    };
     h.Actions.updateEntry(0, e => { e.content = 'B'; });
     const inflight = h.Actions.flushPendingSave();
-    h.Actions.updateEntry(0, e => { e.content = 'A-0'; });   // 改回初始值
+    await tick(10);
+    h.Actions.updateEntry(0, e => { e.content = 'A-0'; });
+    gate.resolve();
     await inflight;
     await h.Actions.flushPendingSave();
 
-    assert.equal(h.diskEntries('A')[0].content, 'A-0', '磁盘不能停在 B');
-    assert.ok(h.diffs.length >= 2, '第二笔必须真的发出，而不是判成「没有变化」');
-    assert.equal(h.diffs.at(-1).before.find(e => e.uid === 0).content, 'B');
+    assert.equal(h.byUid('A', 0).content, 'A-0', '磁盘不能停在 B');
+    assert.equal(h.posts.length, 2, '第二笔必须真的发出');
+    assert.equal(h.posts[0].data.entries['0'].content, 'B');
+    assert.equal(h.posts[1].data.entries['0'].content, 'A-0');
 });
 
 test('写入成功后只推进实际写入的字段，被拒的字段留在旧基线', async () => {
-    const h = createActionsHarness();
-    await readA(h);
-    const before = [entry(0, 'A-0')];
-    const sent = [{ ...entry(0, 'EDIT B'), disable: true }];
-
-    const partial = h.Actions.advanceBaseline(before, sent, { conflicts: [{ uid: 0, fields: ['disable'], staleIdentity: true }] });
-    assert.equal(partial[0].comment, 'EDIT B', '写成功的字段要推进，下一轮才会从 B 往前算');
-    assert.equal(partial[0].disable, false, '被拒的字段不能当成已落盘');
-
-    const clean = h.Actions.advanceBaseline(before, sent, { conflicts: [] });
-    assert.equal(clean[0].disable, true, '没有冲突时整条按写入值推进');
-
-    const deleted = h.Actions.advanceBaseline(before, sent, { conflicts: [{ uid: 0, fields: [], deleted: true }] });
-    assert.equal(deleted[0].comment, 'A-0', '磁盘上已删的条目不推进基线');
+    const h = createSessionHarness();
+    h.seed('A', [entry(0, 'old', { kelaodeEntryId: 'T', order: 0 })]);
+    await h.loadNow('A');
+    h.Actions.updateEntry(0, e => { e.content = 'mine'; e.order = 7; });
+    // 计划前外页把 order 改成第三值：content 正常写，order 留磁盘并进冲突草稿。
+    h.setDiskEntry('A', 0, { order: 9 });
+    await h.Actions.flushPendingSave();
+    assert.equal(h.byUid('A', 0).content, 'mine');
+    assert.equal(h.byUid('A', 0).order, 9, '被拒字段保留磁盘版本');
+    assert.ok(h.Actions.conflictsState().some(item => Number(item.uid) === 0 && item.field === 'order'));
+    // 下一笔只改已确认的 content：从刚确认值继续推进，且不把被拒的 order 写回去。
+    h.Actions.updateEntry(0, e => { e.content = 'next'; });
+    await h.Actions.flushPendingSave();
+    assert.equal(h.byUid('A', 0).content, 'next');
+    assert.equal(h.byUid('A', 0).order, 9);
+    assert.equal(h.posts.length, 2);
 });
 
 test('保存失败时基线不动：失败期间的编辑仍以首次基线重算', async () => {
-    const h = createActionsHarness();
+    const h = createSessionHarness();
     await readA(h);
 
     h.Actions.updateEntry(0, e => { e.content = 'first'; });
-    h.failSaves(true);
+    h.failPost = () => 'fail';
     await assert.rejects(() => h.Actions.flushPendingSave());
+    assert.equal(h.Actions.pendingSaveState()[0].state, 'failed');
     h.Actions.updateEntry(0, e => { e.content = 'second'; });
-    h.failSaves(false);
+    h.failPost = null;
     await h.Actions.flushPendingSave();
 
-    assert.equal(h.diskEntries('A')[0].content, 'second');
+    assert.equal(h.byUid('A', 0).content, 'second');
     assert.equal(h.Actions.hasPendingSave(), false);
 });
 
 test('排序保存失败后在原弹窗重试，必须重新发请求', async () => {
-    const h = createActionsHarness();
+    const h = createSessionHarness();
     await readA(h);
 
-    h.failSaves(true);
+    let failOnce = true;
+    h.failPost = () => {
+        if (!failOnce) return undefined;
+        failOnce = false;
+        return 'fail';
+    };
     const first = await h.Actions.saveEntryOrder(null, new Map([[0, 5], [1, 6]]));
     assert.equal(first.status, 'failed');
-    const diffsAfterFirst = h.diffs.length;
+    const postsAfterFirst = h.posts.length;
 
-    h.failSaves(false);
     const second = await h.Actions.saveEntryOrder(null, new Map([[0, 5], [1, 6]]));
     assert.equal(second.status, 'ok', '重试要真正写入，而不是 none');
-    assert.equal(h.diffs.length, diffsAfterFirst + 1, '第二次必须是一次新的写请求');
-    assert.equal(h.diskEntries('A')[0].order, 5);
-    assert.equal(h.diskEntries('A')[1].order, 6);
+    assert.equal(h.posts.length, postsAfterFirst + 1, '第二次必须是一次新的写请求');
+    assert.equal(h.byUid('A', 0).order, 5);
+    assert.equal(h.byUid('A', 1).order, 6);
 });
 
 test('批量首笔失败后共享列表没被污染，原处重试能写入', async () => {
-    const h = createActionsHarness();
+    const h = createSessionHarness();
     await readA(h);
 
-    h.failSaves(true);
+    let failOnce = true;
+    h.failPost = () => {
+        if (!failOnce) return undefined;
+        failOnce = false;
+        return 'fail';
+    };
     const first = await h.Actions.batchSetExcludeRecursion([0, 1], true);
     assert.equal(first.status, 'failed');
     // 失败不该改内存：卡片此时不能显示成「已启用」
     assert.equal(h.state.entries.every(item => item.excludeRecursion !== true), true, '失败后共享列表要保持原样');
 
-    h.failSaves(false);
     const second = await h.Actions.batchSetExcludeRecursion([0, 1], true);
     assert.equal(second.status, 'ok');
-    assert.equal(h.diskEntries('A')[0].excludeRecursion, true);
-    assert.equal(h.diskEntries('A')[1].excludeRecursion, true);
+    assert.equal(h.byUid('A', 0).excludeRecursion, true);
+    assert.equal(h.byUid('A', 1).excludeRecursion, true);
 });
 
 // ---------- API 层：书级代次与三方合并 ----------

@@ -3,7 +3,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSessionHarness, entry, tick } from './session-harness.mjs';
-import { createActionsHarness, loadNow as loadLegacy } from './actions-harness.mjs';
 import { isSuspectedReplacement, indexBook, ENTRY_TAG } from '../worldbook-identity.js';
 import { EntryWrites } from '../worldbook-write-guard.js';
 
@@ -179,7 +178,6 @@ test('B2-书操作：删除明确失败解除预留并保书，未知先核对�
     let mode = 'fail';
     const originalDelete = h.Actions.API;
     // 用真实 API 方法替换会话 harness 的删除桩，按模式返回
-    h.Actions.setEngine('session');
     // 直接驱动 API.deleteWorldbook 的结果语义由真实 api 模块测试覆盖；这里通过 actions 的屏障验证预留
     // 删除 A 失败时 B 的凭据不受影响
     h.seed('A', [tagged(1, 'a', 'T1')]);
@@ -226,11 +224,11 @@ test('B2-导入覆盖：只换代一次，导入旧标全部换成新标，旧�
     assert.equal(h.Actions.sessionFor('A').incarnation, 1, '只换代一次');
 });
 
-test('B2-旧引擎：删书后迟到的读回不授权，B 的写权不被误撤', async () => {
-    const h = createActionsHarness({ autoLoad: false });
+test('删书只作废指定书：A 被删除时 B 的写权不被误撤', async () => {
+    const h = createSessionHarness();
     h.seed('A', [entry(1, 'a')]);
     h.seed('B', [entry(1, 'b')]);
-    await loadLegacy(h, 'B');
+    await h.loadNow('B');
     const tokenB = EntryWrites.capture();
     await h.Actions.deleteBookDirectly('A');
     assert.equal(EntryWrites.stillOwned(tokenB), true, '删 A 不影响 B');

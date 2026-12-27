@@ -292,7 +292,6 @@ export function createRealHarness() {
         const namespace = relative => localModules.get(path.join(ROOT, relative)).namespace;
         h.Actions = actionsMod.namespace.Actions;
         h.UI = namespace('ui.js').UI;
-        h.Actions.setEngine('session');
         h.random = namespace('worldbook-random.js');
         h.snapshots = namespace('worldbook-snapshots.js');
         h.regex = namespace('worldbook-regex.js');

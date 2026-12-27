@@ -8,8 +8,7 @@ import { pathToFileURL } from 'node:url';
 const url = pathToFileURL(process.cwd() + '/tests/session-harness.mjs');
 const harness = readFileSync(url, 'utf8')
     .replaceAll("from '../", "from '" + new URL('../', url).href)
-    .replace('import.meta.url', JSON.stringify(url.href))
-    .replace('h.Actions.setEngine(', 'h.depthNow = () => lockDepth; h.onNotify=fn=>eventSource.on("worldinfo-updated",fn); h.Actions.setEngine(');
+    .replace('import.meta.url', JSON.stringify(url.href));
 const { createSessionHarness, entry, tick } = await import('data:text/javascript;base64,' + Buffer.from(harness).toString('base64'));
 import * as identity from '../worldbook-identity.js';
 

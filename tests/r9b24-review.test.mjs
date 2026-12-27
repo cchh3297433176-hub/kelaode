@@ -6,15 +6,15 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { compareEntry, entryFingerprint } from '../worldbook-identity.js';
 const root=pathToFileURL(process.cwd()+'/');
 const read=p=>readFileSync(p,'utf8').replace(/\r/g,'');
 const helper=read('tests/session-harness.mjs')
     .replaceAll("from '../","from '"+root.href)
     .replace('import.meta.url',JSON.stringify(new URL('tests/session-harness.mjs',root).href))
-    .replace(/    vm\.createContext\(sandbox\);[\s\S]*?(?=    Object\.assign\(h,)/,'    h.fixture=sandbox;\n')
-    .replace("h.Actions.setEngine('session');",'');
+    .replace(/    vm\.createContext\(sandbox\);[\s\S]*?(?=    Object\.assign\(h,)/,'    h.fixture=sandbox;\n');
 const {createSessionHarness,entry}=await import('data:text/javascript;base64,'+Buffer.from(helper).toString('base64'));
-async function open(engine='session'){
+async function open(){
     const h=createSessionHarness(), f=h.fixture;
     const fields=['document','localStorage','toastr','confirm','prompt','setTimeout','clearTimeout','structuredClone','console'];
     const context=vm.createContext({...Object.fromEntries(fields.map(k=>[k,f[k]])),Map,Set,Date,performance});
@@ -31,7 +31,6 @@ async function open(engine='session'){
     });
     await actions.evaluate();
     h.Actions=actions.namespace.Actions;
-    h.Actions.setEngine(engine);
     h.seed('A',[entry(1,'first',{kelaodeEntryId:'T1',order:1}),entry(2,'second',{kelaodeEntryId:'T2',order:2})]);
     h.API.loadBook=async name=>h.diskEntries(name);
     await h.loadNow('A');
@@ -66,15 +65,12 @@ test('ESM 批量不可递归',async()=>{
     assert.equal(h.byUid('A',1).excludeRecursion,true);
     assert.equal(h.posts.length,1);
 });
-for(const op of ['duplicateEntry','deleteEntry'])test('ESM legacy '+op+' 到达 API 并带身份',async()=>{
-    const h=await open('legacy');
-    const calls=[];
-    h.API.copyEntry=async (book,uid,identity)=>{calls.push([book,uid,identity]);return {ok:true}};
-    h.API.deleteEntries=async (book,[target])=>{calls.push([book,target.uid,target.identity]);return {ok:true,removed:1,stale:[]}};
-    await h.Actions[op](1);
-    assert.equal(calls.length,1);
-    assert.deepEqual(calls[0].slice(0,2),['A',1]);
-    assert.ok(calls[0][2]);
+test('旧比较器保留作隔离回归参照（不再有 legacy 写入引擎）',()=>{
+    const base={uid:1,comment:'x',content:'a',kelaodeEntryId:'T'};
+    assert.equal(compareEntry(base, base, 'T'), 'same');
+    assert.equal(compareEntry({...base,kelaodeEntryId:'U'}, base, 'U'), 'different');
+    assert.equal(compareEntry({uid:1,comment:'x',content:'b'}, {uid:1,comment:'x',content:'a'}, ''), 'unconfirmed');
+    assert.equal(typeof entryFingerprint(base), 'string');
 });
 
 // 接回 B2.4 书单与绑定宿主，记录调用保存时实际处于哪个聊天。
