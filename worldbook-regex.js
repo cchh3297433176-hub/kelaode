@@ -280,7 +280,11 @@ async function editRule(name, original, options = {}) {
     const ticket = options.ticket || captureBookDialog('regex-edit', name, { requireCurrentBook: false });
     const existing = original ? ruleView(original) : null;
     const fresh = original ? null : newRuleTarget(rule);
-    const operationId = newOperationId();
+    // 同一个弹窗里，同一份规范化提交内容共用一个逻辑操作号：内容没变的重试只读结清；
+    // 改了稿就换新操作号重新保存，由回调把本窗上一稿替换成新稿（绝不覆盖别处的第三版）。
+    let operationId = null;
+    let lastAttempt = null;
+    const ownDrafts = new Set();
     const modal = dialog(rule.scriptName);
     const form = element('form', undefined, 'wbr-form');
     const fields = {};
@@ -322,13 +326,31 @@ async function editRule(name, original, options = {}) {
                 minDepth: extra.minDepth, maxDepth: extra.maxDepth,
                 ...Object.fromEntries(Object.entries(fields).map(([key, input]) => [key, input.type === 'checkbox' ? input.checked : input.value])),
                 placement: placement.filter(([, input]) => input.checked).map(([value]) => value) });
+            // 弹窗里提交过的稿子：按规范化后的完整规则内容比对（与盘面读到的规则同一口径）。
+            const signature = JSON.stringify(normalizeRegex(updated));
+            if (!lastAttempt || lastAttempt.signature !== signature) operationId = newOperationId();
+            lastAttempt = { signature };
+            ownDrafts.add(signature);
+            // 本窗已提交过的稿子才允许被本窗后续稿替换；只在保存成功后留在 ownDrafts 里。
+            const earlierDrafts = new Set(ownDrafts);
+            earlierDrafts.delete(signature);
             savedBook = await mutateBook(name, rules => {
+                const id = existing ? existing.id : fresh.id;
+                const matches = rules.filter(item => item.id === id);
+                const current = matches.length === 1 ? matches[0] : null;
+                // 盘面这条规则就是本窗此前提交过的某一稿（已落盘但回读没读到、或本窗后续稿没写成功）
+                const ourDraft = !!current && earlierDrafts.has(JSON.stringify(current));
+                // 盘面已经就是这次要保存的内容（例如上一稿已落盘、本窗改回同一稿）：直接视为已保存，不再写。
+                if (current && JSON.stringify(current) === signature) return rules;
                 if (existing) {
-                    const current = matchedRule(rules, existing);
-                    return rules.map(item => item === current ? updated : item);
+                    if (matches.length === 1 && (JSON.stringify(current) === existing.snapshot || ourDraft)) {
+                        return rules.map(item => item === current ? updated : item);
+                    }
+                    throw new Error('这条正则已在别处被修改或删除，请重新打开');
                 }
-                assertNewRulesAbsent(rules, [fresh]);
-                return [...rules, updated];
+                if (!matches.length) return [...rules, updated];
+                if (ourDraft) return rules.map(item => item === current ? updated : item);
+                throw new Error('正则 ID 已存在，请重新打开');
             }, { ticket, operationId });
             modal.close();
         } catch (error) { report(error); }

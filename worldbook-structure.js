@@ -535,7 +535,12 @@ export function checkStructurePostcondition(pending, data) {
                 if (!item.tag && item.snapshot != null && current.snapshot !== item.snapshot) return false;
                 return true;
             };
+            // 已由 changed 完整核验的目标（前后身份 + 全部变更字段）不再套用只适合写后身份的前置判断：
+            // 否则首次补标未落盘、原盘逐项未变时到不了 not-applied，会一直卡住同书后续保存。
+            const changedUids = new Set((pending.expected?.entries || [])
+                .filter(item => item.kind === 'changed').map(item => Number(item.uid)));
             for (const item of pending.expected?.identity || []) {
+                if (changedUids.has(Number(item.uid))) continue;
                 if (!identityMatches(item)) return 'blocked';
             }
             let applied = 0;
