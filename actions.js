@@ -1325,6 +1325,11 @@ export const Actions = {
                 EntryWrites.releaseBook(name);
                 return { ok: true, created: false };
             }
+            // 名单确认存在、但读回只有缺书占位空壳：只有本页拿到明确 2xx 的新建才能认领；
+            // 回包未知/旧记录不能把这份旧空壳当成刚出现的新文件内容。
+            if (read.emptyShell === true && pending.posted !== 'sent') {
+                return { ok: false, stage: 'unknown', error: '名单确认存在，但只读到与缺书占位相同的空壳，无法确认是本次新建' };
+            }
             if (stableStringify(read.data) !== stableStringify({ entries: {} })) {
                 pendingCreates.delete(name);
                 EntryWrites.releaseBook(name);
@@ -1509,6 +1514,12 @@ export const Actions = {
                 pendingNewCopies.delete(newName);
                 toastr.warning(`新书 "${newName}" 未写入（旧名 "${pending.oldName}" 仍保留），可重新发起`);
                 return { ok: true, newExists: false, newOwned: false, verified: true };
+            }
+            // 旧书本身是空书时，新副本内容也是空壳；名单确认存在后读到的仍可能只是缺书占位。
+            // 没有明确落盘证据就不认领、不删旧书，待核对保留，等之后再次核对。
+            if (read.emptyShell === true && stableStringify(pending.data) === stableStringify({ entries: {} })) {
+                toastr.warning(`新书 "${newName}" 只读到与缺书占位相同的空壳，无法确认是本次写入（旧名 "${pending.oldName}" 仍保留），请稍后再核对`);
+                return { ok: false, stage: 'unknown', error: 'empty-shell-unconfirmed' };
             }
             const matches = !!pending.data
                 && stableStringify(read.data) === stableStringify(pending.data);
@@ -3012,6 +3023,9 @@ export const Actions = {
             }
             const mode = existsInitially ? 'overwrite' : 'new';
             const confirmBaseline = existsInitially ? preflight.data : null;
+            // 名单确认存在但 GET 只有与缺书占位完全相同的空壳：可能是真实空书，也可能是读不到内容的旧占位。
+            // 仍按「已存在」走覆盖确认（不当作空闲新名），但即使确认了也不覆盖，避免拿空壳当真实内容写回。
+            const emptyShellInitially = existsInitially && preflight.emptyShell === true;
             let ownChanges = null;
             let updateRegex = false;
             if (mode === 'overwrite') {
@@ -3025,6 +3039,10 @@ export const Actions = {
                     toastr.warning('上下文已切换，导入取消');
                     return;
                 }
+            }
+            if (mode === 'overwrite' && emptyShellInitially) {
+                toastr.warning('目标世界书只读到与缺书占位相同的空壳，无法核实真实内容；为保护已有空书，导入已取消');
+                return;
             }
             // 进入的条目逐一换全新唯一标记，不信导入旧标；旧顶层表只透传
             const entries = rekeyEntries(content.entries);
@@ -3326,7 +3344,7 @@ export const Actions = {
             const legacySuccess = result === true;
             if (!legacySuccess && result?.ok !== true) {
                 if (result?.pending || result?.created === null) {
-                    pendingCreates.set(name, { at: Date.now(), batchId });
+                    pendingCreates.set(name, { at: Date.now(), batchId, posted: result?.posted ?? null });
                     EntryWrites.reserveBook(name);
                     toastr.warning('新建结果未确认，已保留核对信息；请刷新核对后再试');
                     return;

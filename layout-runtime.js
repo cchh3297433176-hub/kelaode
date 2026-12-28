@@ -2,6 +2,7 @@ import { getContext, extension_settings } from '../../../extensions.js';
 import { saveSettings } from '../../../../script.js';
 import { world_names } from '../../../world-info.js';
 import { getBoundWorldbooks, saveBookChecked, withWorldbookWriteLock } from './worldbook-regex.js';
+import { readBookFromDiskResult } from './worldbook-io.js';
 import { effectiveWorldbookNames, getBookControl, readSnapshots, snapshotEntryDisabled } from './worldbook-chat.js';
 import { createLayoutRow, fingerprintEntry, layoutFields } from './layout-core.js';
 import {
@@ -103,14 +104,12 @@ function managedRandom(entry, book) {
 
 async function loadFreshBook(name) {
     if (!world_names.includes(name)) throw new Error('世界书已重命名或删除，请重新打开');
-    const response = await fetch('/api/worldinfo/get', {
-        method: 'POST', headers: getContext().getRequestHeaders(), cache: 'no-store',
-        body: JSON.stringify({ name }), signal: AbortSignal.timeout(15_000),
-    });
-    if (!response.ok) throw new Error(`读取世界书失败（HTTP ${response.status}）`);
-    const book = await response.json();
-    if (!book?.entries || typeof book.entries !== 'object') throw new Error('世界书已删除或不能读取');
-    return book;
+    // 与条目/结构/改名共用同一套权威读：200 空壳只有在实时名单确认存在时才算存在，名单失败/矛盾按读取失败拒写。
+    const result = await readBookFromDiskResult(name, { syncCache: false });
+    if (result.status === 'missing') throw new Error('世界书已删除或不能读取');
+    if (result.status !== 'ok') throw new Error(`读取世界书失败（${result.error || '读取失败'}）`);
+    if (!result.data?.entries || typeof result.data.entries !== 'object') throw new Error('世界书已删除或不能读取');
+    return result.data;
 }
 
 const writer = createPermanentWriter({

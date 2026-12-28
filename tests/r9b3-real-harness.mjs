@@ -225,6 +225,7 @@ export function createRealHarness() {
             if (at >= 0) hostWorldNames.splice(at, 1);
             return responseJson(200, { ok: true });
         }
+        if (pathname.endsWith('/worldinfo/names')) return responseJson(200, [...disk.keys()]);
         return responseJson(200, { ok: true });
     };
 

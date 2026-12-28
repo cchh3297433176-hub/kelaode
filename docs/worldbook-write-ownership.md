@@ -16,7 +16,7 @@
 
 条目写入不改用整表覆盖，也不经过宿主那条全局防抖。一次落盘分三步，全部在 `worldbook-io.js` 里：
 
-1. **权威读取**：`readBookFromDisk(name)` 直接 `POST /api/worldinfo/get`（`cache: 'no-cache'`），读服务器上的文件，不吃 `loadWorldInfo` 的客户端缓存；读到后顺手把宿主缓存对齐。另一页面已经保存过的内容在这里一定看得到。
+1. **权威读取**：`readBookFromDisk(name)` 直接 `POST /api/worldinfo/get`（`cache: 'no-cache'`），读服务器上的文件，不吃 `loadWorldInfo` 的客户端缓存；读到后顺手把宿主缓存对齐。另一页面已经保存过的内容在这里一定看得到。目标云酒馆对缺书返回 HTTP 200 + `{"entries":{}}`（与真实空书同形），只有这种空壳才额外实时核验 `/api/worldinfo/names`，见下文 R9-B 兼容一节。
 2. **三方字段合并 + 身份核对**：`API.saveEntryDiff(name, before, after)` 用「加载时看到的」「磁盘当前的」「面板里的」三份内容按 UID 判一次身份，再逐字段比：只有自己改过、磁盘没动过的字段才写；两边都改过的保留磁盘版本并计入 `conflicts`；磁盘上已经没有的条目计入 `deleted` 冲突，不复活。身份只有 `same`（同标且各自唯一）和 `compatible`（双无标且整条持久数据一致）允许合并；`stale-target` / `ambiguous` / `needs-relocate` 一律拒整 UID，避免 uid 被复用后正文、关键词、`order`、`depth`、`position` 被写进别人的条目。
 3. **受检写入**：`writeBookChecked(name, data)` 直接 `POST /api/worldinfo/edit`，等原生接口真的返回、检查状态码、对齐缓存、发 `WORLDINFO_UPDATED`（带「自己写的」标记，面板不必再整本重载），最后回读核对——磁盘内容和写进去的不一致就抛错，不当成保存成功。
 
@@ -96,7 +96,7 @@
 
 **书实例（incarnation）**：每本书有实例代次 `incarnationOf(book)`，`sessionFor(book)` 按它建会话；`beginLoad/finishLoad` 与所有票据都带它。`sessionFlights` 存 `{ session, promise }`，旧实例的 Promise 不得阻塞或清掉同名新实例的 flight。`markBookDeleted(book)` 只作废这一本：旧会话标 orphan（草稿留冲突箱，reason `book-deleted`）、代次 +1、`EntryWrites.invalidateBook(book)`、摘宿主缓存、清该书的加载意图；`reviveBook(book)` 作废旧会话并换代、清未确认票据。同名重建/导入覆盖是另一个实例，旧意图、旧起点、迟到回执都不继承。
 
-**有效权威读区分缺书/失败**：`readBookFromDiskResult(name)` 返回 `{status:'ok'|'missing'|'error', data, error}`；只有权威读明确 404 才是 missing，超时/坏 JSON/非 2xx 都是 error。load 时 missing → `markBookDeleted`；error → 不观测、不写缓存、不授写权，旧会话与待写保留，缓存只配临时只读展示；ok 时先做疑似整体替换判定（`isSuspectedReplacement`：旧书有非空标记集合而新书没有任何旧标记、身份结构明显换了才换代；单条变化/丢标/表丢失/普通重载不算），疑似替换只换一次代后重读观测。
+**有效权威读区分缺书/失败**：`readBookFromDiskResult(name)` 返回 `{status:'ok'|'missing'|'error', data, error}`；权威读明确 404 才是 missing，超时/坏 JSON/非 2xx 都是 error；目标云酒馆的 HTTP 200 空壳由实时 `/api/worldinfo/names` 核验（R9-B 兼容，见下），名单失败或矛盾也是 error。load 时 missing → `markBookDeleted`；error → 不观测、不写缓存、不授写权，旧会话与待写保留，缓存只配临时只读展示；ok 时先做疑似整体替换判定（`isSuspectedReplacement`：旧书有非空标记集合而新书没有任何旧标记、身份结构明显换了才换代；单条变化/丢标/表丢失/普通重载不算），疑似替换只换一次代后重读观测。
 
 **共用结构屏障**：新建/复制/删除/排序/批量/整表重排都走 `runStructureOperation(ticket, planner)`：
 1. 同书有未确认结构操作 → 先只读核对，已生效结清一次、明确未生效允许重新发起、证据不足继续阻止；绝不重放。
@@ -159,6 +159,18 @@
 - **正则新建/编辑同窗改稿重试不再静默丢弃**（`worldbook-regex.js` `editRule`）：弹窗按规范化后的完整提交规则内容生成签名；同一份内容的重试沿用同一逻辑操作号（由共用链锁内只读核对，已落盘且原样只结清、不再写，首笔未落盘仍可保存），换了稿就换新逻辑操作号重新提交。弹窗只记本窗自己提交过的稿子签名（`ownDrafts`），保存回调锁内对同一目标 ID 的盘面当前规则核对：盘面已是本次要保存的内容 → 直接视为已保存；盘面仍是打开时原样或本窗此前提交过的某一稿 → 替换为新稿；其余（被外页改成第三版、被删除、新建 ID 被外页占用）一律抛错，留窗保稿并提示，不覆盖第三方内容。新建规则始终沿用弹窗生成的原 ID；换稿不换 ID、盘面仍只有一条规则。不改共用链、`actions.js` 或全局协议。
 - **随机组首次补标未落盘后允许手动重试**（`worldbook-structure.js` `checkStructurePostcondition` 的 `book-update`）：`changed` 条目已带变更前后身份与全部变更字段并做同侧判定，`identity` 里同一 UID 不再重复套用只适合写后身份的前置判断（`changedUids` 跳过）；只改顶层设置时没有 `changed` 条目，未变成员的 `identity` 依赖保护照旧生效。于是原盘逐项未变（补标未落盘）时可达 `not-applied`，同一弹窗手动重试或关窗重开后重新保存可成功；已落盘（`applied`）仍只读结清、不重发不补发通知；只写一半的混合盘面、换标、丢标、歧义、缺失仍判 `blocked`。不自动重放：每次重发都由用户再次点击触发。
 - **B3.2 测试与证据**：`tests/r9b32-review.test.mjs`（9 项，序白原样，UTF-8 LF 单尾换行，SHA-256 `f5a45d8a…7760fb`）基线 5/9，修复后 9/9。新增 `tests/r9b32-followups.test.mjs`（15 项）：基线 `6902d05` 上 9 过 6 败，修复后 15/15；覆盖新建 v1 落盘回读失败后同窗重试 v3 成功且沿用原 ID、v1 落盘后 v2 明确失败再改 v3 成功盘面仍一条、外页把已落盘稿改成第三版时本窗改稿被拒留窗保稿且第三版保留（新建/编辑各一例）、编辑落盘后同窗再改稿成功、新建 ID 被外页占用不覆盖外来规则、随机组有标/无标未落盘原盘未变手动重试成功、只写一半的混合盘面受阻不重发（有标/无标各一例）、外页仅新增无关条目仍可手动重试且保留外页条目（有标/无标各一例）、补标未落盘关窗重开同书重试成功且已有标记不变、仅改设置未落盘后同标无关字段外改仍可重试、补标已落盘回读失败后同窗重试只读结清不重发不补发通知且旧控件重算提示包含组已变化并留窗。全量 `tests/*.test.mjs` 542 项（B3.1 全量 518 + B3.2 独立复审 9 + 补充 15）；真实 SillyTavern、真实 Chromium 双页、390×844 触控、原生磁盘读回仍未验，留 DOGG；无 CAS 的读写间隙与整页刷新丢内存草稿等既有边界不变。
+
+### R9-B 目标云酒馆缺书识别兼容（200 空壳 + 实时 names）
+
+基线 `bedd87d` 上序白的独立回归 `tests/host-get-review.test.mjs`（12 项，序白原样，UTF-8 LF，SHA-256 `47fd69a8…5e1ee5`）为 9 过 3 败：`dummy / create`、`dummy / rename`、`dummy / import`。目标 SillyTavern 1.19.1 对缺书的 `/api/worldinfo/get` 返回 HTTP 200 + `{"entries":{}}`，与真实空书文件同形，原先把空 `entries` 当缺书会导致新建/改名误判重名（0 写）、导入新名误走覆盖确认。本实例另有 `POST /api/worldinfo/names` 返回目录内 `.json` 文件去扩展名的字符串数组（`path.parse(file.name).name`）。修复后 12/12 通过，原 542 项与全量保持通过；只做缺书识别兼容，不改入口、外观、数据格式与写保护，不改正式宿主，不合并、不部署、不进入 C，未提交历史未跟踪文件 `hub-7794653719.txt`。
+
+- **唯一判断入口（`worldbook-io.js`）**：`readBookFromDiskResult(name, {syncCache})` 先 `POST /api/worldinfo/get`；只有 HTTP 404 直接是 `missing`，网络异常/超时/坏 JSON/非 2xx/非对象是 `error`。`isMissingPlaceholder(data)` 只在顶层恰为 `{entries:{}}`（单个 `entries` 键、普通空对象，非数组/null）时为真；普通非空书或带额外顶层字段的书直接返回 `ok`，不增加任何请求。真实 404 路径不变。
+- **200 空壳的实时核验**：仅在空壳时请求一次 `POST /api/worldinfo/names`（`cache:'no-cache'`，15s 超时，携带宿主请求头）。名单非 2xx、网络异常、坏 JSON、非数组、含非字符串/空串/路径分隔符或 NUL、重复项，一律 `status:'error'`，错误码 `names-unavailable` / `names-http-<status>` / `names-bad-json` / `names-bad-payload` / `names-bad-entry` / `names-duplicate`；不当作缺书，不写缓存、不授写权、不释放待核对/预留。绝不使用内存 `world_names` 或 `API.getAllBookNames`。
+- **文件名对齐**：`hostBookFileName(name)` 按宿主 `sanitize-filename(\`${name}.json\`)` 的规则清洗（非法字符、控制字符、纯点、Windows 保留名、尾部点/空格）并按 UTF-8 字节截到 255、不切代理对；`hostBookStem(name)` 按 Node `path.parse` 取 stem。名单里用清洗/截断后的 stem 匹配，例如 `a/b` 命中 `ab.json`、超长名截断后命中已有 250 字节名。截断把 `.json` 扩展名切掉（stem 不完整）或清洗后文件名为空时无法用名单核实，直接 `error: names-unverifiable-name` 安全拒写；不拿原始输入当别名。
+- **名单后重读与矛盾**：取名单后再 `GET` 一次。重读为 404：名单列出该名则 `error: names-conflict`，未列出则 `missing`。重读有真实内容：名单列出则返回新内容；未列出则 `error: names-conflict`（名单过期，不能当缺书）。重读仍是空壳且名单未列出：在认定 `missing` 前再取一次实时名单，复核名单失败或列出该名则 `error`，两次都未列出才 `missing`。重读仍是空壳且名单列出：返回 `status:'ok', data, emptyShell:true`，不把空壳写进宿主缓存（`syncCache` 也不写）。
+- **消费方（`actions.js` / `api.js` / `layout-runtime.js`）**：`readBookFromDisk` 只做 `ok→data / missing→null / 其余 throw` 的兼容包装，全部调用方共用同一判断。`actionCreateNew`/`actionRename` 锁内查重遇到 `ok`（含 `emptyShell`）即拒绝，`error` 安全取消并保留草稿/预留；`api.renameWorldbook` 写前复核旧书与目标、写新读回、删旧前复核都走 `readBookFromDisk`，因此空壳目标按已存在拒绝、空壳新副本按名单结果核对。`actionHandleImport` 预检得到 `ok + emptyShell` 时仍按「已存在」走覆盖确认（不当作空闲新名），但用户确认后也不覆盖，提示「只读到与缺书占位相同的空壳……为保护已有空书，导入已取消」，避免拿空壳覆盖真实空书。`loadFreshBook`（`layout-runtime.js`）改走 `readBookFromDiskResult`，名单失败按读取失败拒写。`reconcilePendingCreate` 在 `read.emptyShell` 且本页没有拿到明确 `posted:'sent'`（新建回包为 2xx 但读回失败）时不认领旧空壳、保留待核对与预留；`reconcilePendingNewCopy` 对空书待核对副本只读到空壳时同样不认领、不删旧书、不通知；`actionCreateNew` 记录 `posted` 状态供此判断。
+- **测试与证据**：`tests/host-get-review.test.mjs`（12 项，序白原样，UTF-8 LF，SHA-256 `47fd69a8…5e1ee5`）基线 9/12，修复后 12/12。新增 `tests/host-get-followups.test.mjs`（24 项，真实 ESM + 最小 DOM + 内存盘；GET 缺书按 200 空壳、names 返回真实文件名列表）：名单失败矩阵 8 种（HTTP 500、网络异常、坏 JSON、非数组、非字符串项、空串项、路径分隔符项、重复项）下新建/改名/导入新名零写入、原书保留且仍可编辑；缺书复核时名单再失败或矛盾、名单列出但重读 404、名单未列但重读有内容均拒写；读取等待期间目标被非空书或真实空书抢占时新建/改名零写、目标保留；真实空书占名时新建/改名拒绝，导入取消与确认覆盖都拒写且内容不变；真实空书在名单正常时可加载、新增条目落盘、显式删除，名单失败时加载只读、更新不落盘、删除/改名取消且不标记删除、不释放真实书；`a/b` 清洗为 `ab`、255 字节截断撞名、`con` 清洗为空均拒绝或安全报错；新建/改名/导入写后未落盘时明确失败或保留未确认，不认领、不通知、不删旧、不自动重放；旧空壳不被认领为新建成果或空书改名副本；真实空书正常改名可完成；普通非空书加载/保存与真实 404 宿主不请求 names，GET 500 不请求 names。全量 `tests/*.test.mjs` 578 项（原 554 + 新增 24）通过；`tests/layout-runtime.test.mjs` 5 项通过。
+- **已知边界**：真实空书与「名单确认存在但 GET 只返回旧空壳」在接口上不可区分，统一按存在处理（`ok + emptyShell`）；因此真实空书不能通过导入覆盖来改写（可正常加载、编辑条目、显式删除），旧空壳也不会被写路径当作新内容认领。`names` 若持续返回空数组或过期名单（不包含实际存在但 GET 只返回空壳的书），会判 `missing`——单次实时名单无法证明过期，只能依赖名单与 GET 的一致性复核。`api.createWorldbook` 自身没有写前预检，新建依赖 `actionCreateNew` 锁内查重；`renameWorldbook` 写前复核与 POST 之间、names 与 POST 之间仍无 CAS（既有边界）。`writeBookChecked` 写空书（如删除最后一条）的读回核对在空壳路径下仍可能把旧空壳当成功（与真实空书同形）。`names` 为宿主本地修改新增的接口，原版 SillyTavern 无此端点时会 `names-http-404` 安全拒写空壳路径（普通非空书不受影响）。本轮未做真实酒馆/云端写入，仅隔离 Node 合成回归；线上真实原生验收留 DOGG。
 
 ## 写入结果：区分全成、部分、冲突、失败、未写入
 
@@ -252,7 +264,7 @@
 
 ## 测试与未验边界
 
-合成回归（`node --experimental-vm-modules --test --test-isolation=none tests/*.test.mjs`；截至 R9-B3 共 485 项通过）：
+合成回归（`node --experimental-vm-modules --test --test-isolation=none tests/*.test.mjs`；截至 R9-B 兼容共 578 项通过）：
 
 - `tests/worldbook-write-guard.test.mjs`（14 项，已迁到会话 harness；内存宿主 + 可挂起读取）：A/B 延迟加载下的重排、批量、拖拽、增删、复制拒绝；正文弹窗跨书提交被拒；改名等待保存后切书不改到另一本；删书后迟到读回不授权、不复活；防抖旧列表不覆盖新增/删除/外部更新；排序弹窗取消不污染；换聊天撤销写权；保存失败保留可重试；加载中切模型读回重建统计。
 - `tests/worldbook-io.test.mjs`（6 项）：权威读取绕开缓存、受检写入等响应并回读核对、非 2xx 抛错、回读不一致报错、`stableStringify` 与键序无关、删书后缓存摘除。
@@ -290,7 +302,9 @@
 - `tests/r9b31-followups.test.mjs`（20 项，R9-B3.1 补充）：正则迁移失败恢复/同操作同 ID 重试/外改不补偿/并发保留；生成绑定与导入的重试结清；过期 missing 读三例；慢书不阻塞；快照分组后被替换对象再存被拒与重新分组、新增、删除；随机组回读失败后外页换标不重放；仅改设置时的依赖身份 swap/missing/ambiguous 与同标正例。基线 7 过 13 败，修复后 20/20。
 - `tests/r9b32-review.test.mjs`（9 项，R9-B3.2 独立复审）：正则新建/编辑核对失败后重试 same/changed/unsent；随机组未落盘后手动重试有标/无标；旧书未落盘重载同书后可保存快照。基线 `6902d05` 5 过 4 败，B3.2 修复后 9/9。
 - `tests/r9b32-followups.test.mjs`（15 项，R9-B3.2 补充）：正则同窗改稿重试/第三稿/连续改稿/ID 占用；随机组无标补标未落盘重试、混合盘面受阻、仅新增无关条目可重试、关窗重开同书重试、仅改设置同标外改可重试、已落盘只读结清不重发不补发通知。基线 9 过 6 败，修复后 15/15。
+- `tests/host-get-review.test.mjs`（12 项，序白原样）：dummy（缺书 200 空壳）/404/empty（真实空书）/error（GET 500）× create/rename/import 对照。基线 9/12，修复后 12/12。
+- `tests/host-get-followups.test.mjs`（24 项，R9-B 补充）：名单失败矩阵（8 种）下新建/改名/导入零写入；名单与重读矛盾、目标抢占（非空/真实空书）、真实空书占名（含确认覆盖拒写与显式删除）、非法名清洗/截断/空文件名、写后未落盘（新建/改名/导入）、旧空壳不被认领（新建/空书改名副本）、真实空书正常改名、普通非空书与真实 404/GET 500 不查名单。24/24 通过。
 
 本机 st-lab 原生回归（真实面板 + 原生接口 + 磁盘哈希回读，baseline / cloud 两种模式）：`st-lab/tools/dogg-p0-repro.mjs` 的 `r7-1..r7-4` 覆盖首笔失败、快照/随机组/正则覆盖、uid 复用、排序与批量部分冲突；`r8-1..r8-3` 覆盖同一条目连续编辑三组、uid 复用后五个字段与控制组、排序与批量在原弹窗重试；`r9-1..r9-12` 覆盖切书往返、在途续写、外部更新、冲突草稿、回读失败、慢请求、迟到读；`r9-a2-*` 覆盖本轮的展示起点、迟到核对与缓存回退；`r1..r5` 覆盖等待保存后切书、跨书快速保存、双页面并发、保存失败与连续操作、旧数据兼容；另有 390px 触屏编辑。
 
-未验：宿主机无 CAS 时的读写间隙竞态（见上一节，需要宿主事务支持）；真实第三方插件同书并写；双重正则与切卡撤销；移动端拖拽手势；外部以「删除后重建」方式复用 uid 且两边都没有真实标记时，完全同名同内容重建在客户端无法证明连续性（单列为边界；一旦有任一持久字段变化或换标即拒写保稿）。B2 的屏障与书级操作、B3 的共用扩展链与三类入口已在隔离 Node/最小 DOM 合成测试覆盖，真实 SillyTavern、Chromium 双页、390×844 触控与原生磁盘读回待完整 B 候选由 DOGG 验收。冲突差异/重新定位/确认应用 UI、缺省值统一、优先级纯显示与性能对照仍在阶段 C，未提前实施。索引仍会为每条序列化整条内容，observe 与核对各自建一次索引；本轮不合并快照复用，性能对照留到 C。
+未验：宿主机无 CAS 时的读写间隙竞态（见上一节，需要宿主事务支持）；真实第三方插件同书并写；双重正则与切卡撤销；移动端拖拽手势；外部以「删除后重建」方式复用 uid 且两边都没有真实标记时，完全同名同内容重建在客户端无法证明连续性（单列为边界；一旦有任一持久字段变化或换标即拒写保稿）。B2 的屏障与书级操作、B3 的共用扩展链与三类入口、R9-B 的 200 空壳 + 实时 names 兼容已在隔离 Node/最小 DOM 合成测试覆盖；真实 SillyTavern、Chromium 双页、390×844 触控与原生磁盘读回（含云端真实 200 空壳 + names 组合）待 DOGG 验收。R9-B 已知边界见上节：真实空书与旧空壳不可区分、过期/空名单被判 missing、`api.createWorldbook` 无写前预检、names 与 POST 间无 CAS、`writeBookChecked` 写空书核对边界、原版无 `/api/worldinfo/names` 宿主的安全拒写。冲突差异/重新定位/确认应用 UI、缺省值统一、优先级纯显示与性能对照仍在阶段 C，未提前实施。索引仍会为每条序列化整条内容，observe 与核对各自建一次索引；本轮不合并快照复用，性能对照留到 C。

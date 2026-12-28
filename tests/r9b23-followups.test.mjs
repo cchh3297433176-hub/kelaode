@@ -50,13 +50,14 @@ async function setup() {
         document: { getElementById: () => null, createElement: () => ({ style: {}, classList: { toggle() {} }, remove() {} }), body: { appendChild() {} } },
         event_types: { WORLDINFO_UPDATED: 'updated' }, eventSource: { on() {}, emit: (type, name) => onNotify(name) },
         async fetch(requestUrl, options) {
-            const { name, data } = JSON.parse(options.body);
+            const { name, data } = JSON.parse(options.body || '{}');
             const response = (status, obj) => ({ ok: status === 200, status, json: async () => clone(obj) });
-            h.trace.push(requestUrl.split('/').pop() + ' ' + name);
+            h.trace.push(requestUrl.split('/').pop() + (requestUrl === '/api/worldinfo/names' ? '' : ' ' + name));
             if (requestUrl === '/api/worldinfo/get') {
                 if (h.apiFailGet && h.apiFailGet(name)) return response(500, {});
                 return h.disk.has(name) ? response(200, h.disk.get(name)) : response(404);
             }
+            if (requestUrl === '/api/worldinfo/names') return response(200, [...h.disk.keys()]);
             if (requestUrl === '/api/worldinfo/edit') {
                 if (h.editMode === 'fail') return response(500);
                 if (h.editMode === 'not-applied') throw new Error('edit request lost before write');

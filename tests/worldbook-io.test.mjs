@@ -31,6 +31,9 @@ function makeIo({ disk = {}, editStatus = 200, mismatch = false } = {}) {
                 if (!(body.name in disk)) return { status: 404, ok: false };
                 return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(disk[body.name])) };
             }
+            if (url.includes('/api/worldinfo/names')) {
+                return { ok: true, status: 200, json: async () => Object.keys(disk) };
+            }
             if (editStatus !== 200) return { ok: false, status: editStatus };
             disk[body.name] = mismatch ? { entries: { 9: { uid: 9 } } } : JSON.parse(JSON.stringify(body.data));
             return { ok: true, status: 200 };

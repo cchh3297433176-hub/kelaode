@@ -36,6 +36,12 @@ async function fixture() {
         bookTicketCurrent:()=>true,
         updateBook:()=>{},
     });
+    stub('./worldbook-io.js',{
+        readBookFromDiskResult:async name=>{
+            const data=await context.loadWorldInfo(name);
+            return data?{status:'ok',data,error:null}:{status:'missing',data:null,error:null};
+        },
+    });
     stub('./worldbook-regex.js',{
         getBoundWorldbooks:async()=>['fixture'],
         withWorldbookWriteLock:fn=>fn(),

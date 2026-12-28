@@ -49,6 +49,7 @@ async function setup(mode='normal') {
             const response=(status,obj)=>({ok:status===200,status,json:async()=>structuredClone(obj)});
             h.trace.push(url.split('/').pop()+' '+name);
             if(url==='/api/worldinfo/get') return h.disk.has(name)?response(200,h.disk.get(name)):response(404);
+            if(url==='/api/worldinfo/names') return response(200,[...h.disk.keys()]);
             if(url==='/api/worldinfo/edit') {
                 if(mode==='edit-fail')return response(500);
                 h.disk.set(name,data);
