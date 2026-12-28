@@ -278,17 +278,26 @@ test('真实空书：名单正常时可加载、可编辑落盘，也可显式�
     assert.equal(h.Actions.isBookAlive('X'), false);
 });
 
-// 四、非法名别名碰撞：清洗、截断后撞到已有文件时不能放行。
-test('非法名别名：a/b 清洗为 ab、超长名截断后撞到已有空书，新建均拒绝且目标不变', async () => {
-    // 清洗别名 a/b -> ab.json -> stem ab。
+// 四、非法名别名：输入名会被宿主清洗/截断改写 → 入口尽早提示改名并停止（不静默更名、不写删、不动绑定）。
+// io 层按清洗/截断后的文件名核对名单的防线仍然保留，下面直接调 io 验证。
+test('非法名别名：a/b、超长截断名、保留名 con 在新建入口即被提示改名拒绝，零请求零写入、目标不变', async () => {
+    // 清洗别名 a/b -> ab.json -> stem ab。已有空书 ab 原样保留。
     let h = await boot({ seedX: null });
     h.seed('ab', []);
     h.promptValue = 'a/b';
+    h.calls.get.length = 0;
+    h.calls.names.length = 0;
     await h.Actions.actionCreateNew();
     assert.equal(h.posts.length, 0);
+    assert.equal(h.calls.get.length, 0, '入口就停止，不再读宿主');
+    assert.equal(h.calls.names.length, 0);
     assert.deepEqual(h.diskData('ab'), { entries: {} });
     assert.equal(h.disk.has('a/b'), false);
-    assert.ok(h.errors.some(m => m.includes('该名称已存在')), JSON.stringify(h.errors));
+    assert.deepEqual(h.errors, [], '提示改名而不是报错');
+    assert.ok(h.warnings.some(m => m.includes('a/b') && m.includes('ab') && m.includes('请改用不会被改写的名称')), JSON.stringify(h.warnings));
+    assert.equal(h.state.currentBookName, 'A');
+    assert.equal(h.EntryWrites.isReserved('a/b'), false);
+    assert.equal(h.EntryWrites.isReserved('ab'), false);
 
     // 255 字节截断：长名尾部被截掉后与已有空书同名。
     const stem = 'a'.repeat(250);
@@ -296,19 +305,65 @@ test('非法名别名：a/b 清洗为 ab、超长名截断后撞到已有空书�
     h = await boot();
     h.seed(stem, []);
     h.promptValue = longName;
+    h.calls.get.length = 0;
+    h.calls.names.length = 0;
     await h.Actions.actionCreateNew();
     assert.equal(h.posts.length, 0);
+    assert.equal(h.calls.get.length, 0);
+    assert.equal(h.calls.names.length, 0);
     assert.deepEqual(h.diskData(stem), { entries: {} });
     assert.equal(h.disk.has(longName), false);
-    assert.ok(h.errors.some(m => m.includes('该名称已存在')), JSON.stringify(h.errors));
+    assert.deepEqual(h.errors, []);
+    assert.ok(h.warnings.some(m => m.includes('请改用不会被改写的名称')), JSON.stringify(h.warnings));
 
-    // Windows 保留名清洗后为空文件名：无法用名单核实，直接安全拒写。
+    // Windows 保留名清洗后为空文件名：同样入口拦下。
     h = await boot();
     h.promptValue = 'con';
+    h.calls.get.length = 0;
+    h.calls.names.length = 0;
     await h.Actions.actionCreateNew();
     assert.equal(h.posts.length, 0);
-    assert.equal(h.calls.names.length, 0, '无法核实文件名时不再把名单当依据');
-    assert.ok(h.errors.some(m => m.includes('names-unverifiable-name')), JSON.stringify(h.errors));
+    assert.equal(h.calls.get.length, 0);
+    assert.equal(h.calls.names.length, 0, '无法核实文件名时不依赖名单');
+    assert.ok(h.warnings.some(m => m.includes('con') && m.includes('请改用不会被改写的名称')), JSON.stringify(h.warnings));
+});
+
+test('io 层文件名对齐仍生效：a/b 命中既有空书 ab 的 emptyShell；截断名命中；con 无法核实直接 error', async () => {
+    // 清洗别名 a/b -> ab.json -> stem ab，名单含 ab → 空壳按存在返回。
+    let h = await boot({ seedX: null });
+    h.seed('ab', []);
+    let r = await h.modules.io.readBookFromDiskResult('a/b', { syncCache: false });
+    assert.equal(r.status, 'ok');
+    assert.equal(r.emptyShell, true);
+    assert.deepEqual(r.data, { entries: {} });
+
+    // 截断名：a*250 + '.jsonX' -> a*250 + '.json'，stem 命中既有空书。
+    const stem = 'a'.repeat(250);
+    const longName = stem + '.jsonX';
+    h = await boot();
+    h.seed(stem, []);
+    r = await h.modules.io.readBookFromDiskResult(longName, { syncCache: false });
+    assert.equal(r.status, 'ok');
+    assert.equal(r.emptyShell, true);
+
+    // con 清洗后为空文件名，无法用名单证明存在或缺失 → error，不当作缺书。
+    h = await boot();
+    r = await h.modules.io.readBookFromDiskResult('con', { syncCache: false });
+    assert.equal(r.status, 'error');
+    assert.equal(r.error, 'names-unverifiable-name');
+    assert.equal(h.calls.names.length, 0);
+});
+
+test('合法名称不被误伤：中文、全角冒号、空格、emoji、带 .json 后缀的书名都能正常新建', async () => {
+    for (const name of ['普通中文书名', '夜市：一楼主', '带 空格 的书', '书📚名', 'book.v2']) {
+        const h = await boot();
+        h.promptValue = name;
+        await h.Actions.actionCreateNew();
+        assert.equal(h.posts.length, 1, name + ' 应正常创建：' + JSON.stringify({ warnings: h.warnings, errors: h.errors }));
+        assert.equal(h.disk.has(name), true, name);
+        assert.equal(h.state.currentBookName, name, name);
+        assert.deepEqual(h.errors, [], name);
+    }
 });
 
 // 五、写后未落盘：edit 返回 200 但文件没有真正写下去，不能报成功。
@@ -481,4 +536,160 @@ test('真实 404 宿主：非空书改名全程不请求 names；GET 500 读取�
     assert.equal(h.calls.names.length, 0, 'GET 明确失败不查名单');
     assert.equal(h.posts.length, 0);
     assert.ok(h.errors.some(m => m.includes('创建失败')), JSON.stringify(h.errors));
+});
+
+// 八、首次核对就成功读到空壳（不额外注入 GET 失败）：另一页先建了同名空书、本页写入未送达 → 不认领、不通知、不删旧、不改绑。
+test('首次核对即为空壳：新建未送达且另一页已建同名空书 → 保留待核对、不通知成功、手动重试不重发', async () => {
+    const h = await boot();
+    h.beforePost = async name => {
+        if (name !== 'X') return undefined;
+        h.seed('X', []); // 另一页先建了同名空书；本页 edit 在送达前断开
+        return 'unknown-not-applied';
+    };
+    const before = h.gets.length;
+    await h.Actions.actionCreateNew();
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.calls.edit, ['X']);
+    assert.deepEqual(h.diskData('X'), { entries: {} }, '盘面只有另一页的空书');
+    assert.ok(h.gets.length > before, '首次核对确实读了 GET');
+    assert.equal(h.notifications.some(item => item.name === 'X'), false, '不能认领别页空书并通知成功');
+    assert.equal(h.toasts.some(item => item.level === 'success' && String(item.message).includes('新建成功')), false);
+    assert.equal(h.state.currentBookName, 'A');
+    assert.equal(h.Actions.isBookAlive('A'), true);
+    assert.deepEqual(h.errors, [], '未确认不是明确失败');
+    assert.ok(h.warnings.some(m => m.includes('新建结果未确认')), JSON.stringify(h.warnings));
+    assert.equal(h.EntryWrites.isReserved('X'), true, '结果未知保留预留与待核对');
+    assert.equal(h.EntryWrites.isReserved('A'), false);
+
+    // 用户再次点新建：只做只读核对，名单确认存在但只读到空壳 → 仍不认领、不重发。
+    await h.Actions.actionCreateNew();
+    assert.equal(h.posts.length, 1, '不自动重发 edit');
+    assert.equal(h.EntryWrites.isReserved('X'), true);
+    assert.equal(h.notifications.some(item => item.name === 'X'), false);
+    assert.ok(h.warnings.some(m => m.includes('该名称的新建结果仍未确认')), JSON.stringify(h.warnings));
+    assert.equal(h.state.currentBookName, 'A', '不偷切到别页的空书');
+
+    // 重载核对同样不认领，预留与待核对保留，不重放。
+    await h.loadNow('X');
+    assert.equal(h.notifications.some(item => item.name === 'X'), false);
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.EntryWrites.isReserved('X'), true);
+    assert.deepEqual(h.diskData('X'), { entries: {} });
+});
+
+test('首次核对即为空壳：API 层新建直接核对也返回待核对而不是成功', async () => {
+    const h = await boot();
+    h.beforePost = async name => {
+        if (name !== 'X') return undefined;
+        h.seed('X', []);
+        return 'unknown-not-applied';
+    };
+    const result = await h.modules.api.API.createWorldbook('X');
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.created, null);
+    assert.equal(result.pending, true);
+    assert.equal(result.posted, 'unknown');
+    assert.match(String(result.error), /空壳/);
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.diskData('X'), { entries: {} });
+});
+
+test('首次核对即为空壳：空书改名未送达且另一页已建同名空书 → 不认领、不删旧、不改绑、不通知、不重放', async () => {
+    const h = await boot({ aRows: [] });
+    h.context.chatMetadata.world_info = 'A';
+    h.beforePost = async name => {
+        if (name !== 'X') return undefined;
+        h.seed('X', []); // 另一页先建了同名空书；本页 edit 在送达前断开
+        return 'unknown-not-applied';
+    };
+    const before = h.gets.length;
+    await h.Actions.actionRename();
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.calls.edit, ['X']);
+    assert.deepEqual(h.calls.delete, [], '不得删旧书');
+    assert.ok(h.gets.length > before, '首次核对确实读了 GET');
+    assert.equal(h.disk.has('A'), true, '原书保留');
+    assert.deepEqual(h.diskData('X'), { entries: {} }, '别页的空书原样保留，未被改写');
+    assert.equal(h.context.chatMetadata.world_info, 'A', '不得迁移绑定');
+    assert.equal(h.notifications.some(item => item.name === 'X'), false, '不能认领并通知成功');
+    assert.equal(h.state.currentBookName, 'A');
+    assert.equal(h.Actions.isBookAlive('A'), true);
+    assert.equal(h.EntryWrites.isReserved('A'), false);
+    assert.ok(h.errors.some(m => m.includes('重命名失败') && m.includes('空壳')), JSON.stringify(h.errors));
+    assert.equal(h.disk.has('Y'), false);
+
+    // 之后再核对/重载原书：只读，不续删旧书、不重发 edit、不通知。
+    await h.loadNow('A');
+    await tick(5);
+    assert.equal(h.posts.length, 1, '不自动重发 edit');
+    assert.deepEqual(h.calls.delete, [], '不删旧书');
+    assert.equal(h.disk.has('A'), true);
+    assert.equal(h.notifications.some(item => item.name === 'X'), false);
+    assert.equal(h.context.chatMetadata.world_info, 'A');
+});
+
+test('首次核对即为空壳：API 层空书改名直接核对报告未认领、旧书仍在', async () => {
+    const h = await boot({ aRows: [] });
+    h.beforePost = async name => {
+        if (name !== 'X') return undefined;
+        h.seed('X', []);
+        return 'unknown-not-applied';
+    };
+    const report = await h.modules.api.API.renameWorldbook('A', 'X', { baseline: { entries: {} }, valid: () => true });
+    assert.equal(report.ok, false, JSON.stringify(report));
+    assert.equal(report.stage, 'write-new');
+    assert.equal(report.newExists, true);
+    assert.equal(report.newOwned, false, '不认领别页空书');
+    assert.equal(report.oldDeleted, false);
+    assert.equal(report.oldExists, true);
+    assert.equal(report.stages.writeNew, 'unknown');
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.disk.has('A'), true);
+    assert.deepEqual(h.diskData('X'), { entries: {} });
+    assert.match(String(report.error), /空壳/);
+});
+
+test('非空书改名回包未知但已落盘：按内容核对仍可认领（不误伤正常恢复），只删旧一次、通知一次', async () => {
+    const h = await boot();
+    h.context.chatMetadata.world_info = 'A';
+    h.beforePost = async name => name === 'X' ? 'unknown-applied' : undefined;
+    await h.Actions.actionRename();
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.calls.edit, ['X']);
+    assert.deepEqual(h.calls.delete, ['A']);
+    assert.equal(h.disk.has('A'), false);
+    assert.equal(h.byUid('X', 1).content, 'old');
+    assert.equal(h.context.chatMetadata.world_info, 'X');
+    assert.equal(h.notifications.filter(item => item.name === 'X').length, 1, '确认后只通知一次');
+    assert.equal(h.errors.some(m => m.includes('重命名失败')), false, JSON.stringify(h.errors));
+    assert.equal(h.state.currentBookName, 'X');
+    assert.equal(h.EntryWrites.isReserved('A'), false);
+    assert.equal(h.EntryWrites.isReserved('X'), false);
+});
+
+test('空书导入结果未知且另一页已建同名空书：不认领、不通知成功、保留未确认、不重放', async () => {
+    const h = await boot();
+    const emptyFile = { name: 'empty.json', async text() { return JSON.stringify({ entries: {} }); } };
+    h.beforePost = async name => {
+        if (name !== 'X') return undefined;
+        h.seed('X', []); // 另一页先建了同名空书；本页导入在送达前断开
+        return 'unknown-not-applied';
+    };
+    await h.Actions.actionHandleImport(emptyFile);
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.calls.edit, ['X']);
+    assert.deepEqual(h.diskData('X'), { entries: {} });
+    assert.equal(h.notifications.some(item => item.name === 'X'), false, '不能认领并通知成功');
+    assert.equal(h.toasts.some(item => item.level === 'success' && String(item.message).includes('导入成功')), false);
+    assert.equal(h.state.currentBookName, 'A');
+    assert.equal(h.Actions.isBookAlive('A'), true);
+    assert.equal(h.byUid('A', 1).content, 'old');
+    assert.deepEqual(h.errors, [], JSON.stringify(h.errors));
+    assert.ok(h.warnings.some(m => m.includes('导入结果未确认')), JSON.stringify(h.warnings));
+    // 之后的普通加载/核对不重放、不补发成功通知。
+    await h.loadNow('A');
+    await tick(5);
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.notifications.some(item => item.name === 'X'), false);
+    assert.deepEqual(h.diskData('X'), { entries: {} });
 });

@@ -8,7 +8,7 @@ import { API, setCharBindings, charSetAuxWorlds } from './api.js';
 import { UI } from './ui.js';
 import { logger } from './logger.js';
 import { EntryWrites } from './worldbook-write-guard.js';
-import { acceptBookSnapshot, forgetBook, isSelfWrite, notifyBookUpdated, postBook, readBookFromDisk, readBookFromDiskResult } from './worldbook-io.js';
+import { acceptBookSnapshot, forgetBook, hostBookStem, isHostBookNameFaithful, isSelfWrite, notifyBookUpdated, postBook, readBookFromDisk, readBookFromDiskResult } from './worldbook-io.js';
 import { PANEL_FIELDS, SessionStore, entriesFromBookData, normField } from './worldbook-session.js';
 import { applySessionWrites, buildSessionPatch, verifySessionPatch } from './worldbook-session-writer.js';
 import { TokenStats } from './worldbook-tokens.js';
@@ -305,6 +305,19 @@ function flightFor(session) {
 }
 // 书级操作单飞：改名、删除一次只跑一个。
 let bookOperation = null;
+
+// 宿主 get/edit/delete 都先经 sanitize-filename(`${name}.json`)；输入名若会被清洗或截断改写，
+// 用户确认、写删、绑定和缓存指向的就是另一个书名（如「夜市:一楼」实际写入「夜市一楼」）。
+// 新建、改名、导入入口在动手之前提示改名并停止：不静默替用户换名，也不拿改写后的名字弹覆盖确认。
+function rejectRewrittenBookName(name) {
+    if (isHostBookNameFaithful(name)) return false;
+    const actual = hostBookStem(name);
+    const shown = actual
+        ? `（宿主会将它改写为「${actual.length > 40 ? actual.slice(0, 40) + '…' : actual}」）`
+        : '';
+    toastr.warning(`名称「${name}」会被宿主清理或截断${shown}，实际书名与输入不一致；请改用不会被改写的名称后再试`);
+    return true;
+}
 
 export const Actions = {
     async flushPendingSave({ waitForInflight = false, background = false, auto = false } = {}) {
@@ -3001,6 +3014,7 @@ export const Actions = {
             }
             const name = target ?? prompt('请输入导入后的世界书名称:', file.name.replace(/\.(json|wb)$/i, ''));
             if (!name) return;
+            if (rejectRewrittenBookName(name)) return;
             if (!contextCurrent()) {
                 toastr.warning('上下文已切换，导入取消');
                 return;
@@ -3177,7 +3191,10 @@ export const Actions = {
                     if (posted.status === 'failed') return { ok: false, stage: 'post', error: `HTTP ${posted.httpStatus}` };
                     if (posted.status === 'not-sent') return { ok: false, stage: 'post', error: posted.error };
                     const back = await readBookFromDiskResult(name, { syncCache: false });
-                    if (back.status === 'ok' && stableStringify(back.data) === stableStringify(data)) {
+                    // 写入结果未知、导入内容本身就是空书、读回又只有空壳：无法证明这份空书是本次导入写入的，不认领。
+                    const unprovableShell = back.status === 'ok' && back.emptyShell === true
+                        && stableStringify(data) === stableStringify({ entries: {} });
+                    if (!unprovableShell && back.status === 'ok' && stableStringify(back.data) === stableStringify(data)) {
                         return { ok: true, data: back.data, isNew: true };
                     }
                     importReservations.add(name);
@@ -3294,6 +3311,7 @@ export const Actions = {
     async actionCreateNew() {
         const name = prompt("请输入新世界书名称:");
         if (!name) return;
+        if (rejectRewrittenBookName(name)) return;
         if (bookOperation) return toastr.warning('上一个世界书操作还没完成');
         // 页面与上下文在恢复 await 之前冻结；恢复期间切到别的书后，旧请求不得继续写或导航。
         const contextTicket = capturePageTicket();
@@ -3430,6 +3448,7 @@ export const Actions = {
         const book = target.book;
         const newName = prompt("重命名世界书为:", book);
         if (!newName || newName === book) return;
+        if (rejectRewrittenBookName(newName)) return;
         if (STATE.allBookNames.includes(newName)) return toastr.warning("目标名称已存在");
         const contextTicket = capturePageTicket();
         const contextCurrent = () => pageTicketCurrent(contextTicket)

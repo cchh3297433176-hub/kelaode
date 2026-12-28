@@ -54,6 +54,75 @@ function deferred() {
     return { promise, resolve };
 }
 
+// 与 worldbook-io.js 相同的宿主文件名规则（sanitize-filename + 255 字节截断），供 actions.js 的入口校验使用。
+const HOST_FILE_MAX_BYTES = 255;
+const HOST_ILLEGAL_RE = /[\/\?<>\\:\*\|"]/g;
+const HOST_CONTROL_RE = /[\x00-\x1f\x80-\x9f]/g;
+function hostUtf8ByteLength(segment) {
+    let bytes = 0;
+    for (let i = 0; i < segment.length; i += 1) {
+        const code = segment.charCodeAt(i);
+        if (code <= 0x7f) bytes += 1;
+        else if (code <= 0x7ff) bytes += 2;
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < segment.length) {
+            const next = segment.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i += 1; } else { bytes += 3; }
+        } else bytes += 3;
+    }
+    return bytes;
+}
+function hostTruncateUtf8Bytes(text, maxBytes) {
+    let used = 0;
+    for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        let segment = text[i];
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+            const next = text.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) { i += 1; segment += text[i]; }
+        }
+        const size = hostUtf8ByteLength(segment);
+        if (used + size > maxBytes) return text.slice(0, i + 1 - segment.length);
+        used += size;
+        if (used === maxBytes) return text.slice(0, i + 1);
+    }
+    return text;
+}
+function hostBookFileName(name) {
+    return hostTruncateUtf8Bytes(`${name}.json`
+        .replace(HOST_ILLEGAL_RE, '')
+        .replace(HOST_CONTROL_RE, '')
+        .replace(/^\.+$/, '')
+        .replace(/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i, '')
+        .replace(/[\. ]+$/, ''), HOST_FILE_MAX_BYTES);
+}
+function hostBaseParts(base) {
+    let startDot = -1;
+    let end = -1;
+    let preDotState = 0;
+    for (let i = base.length - 1; i >= 0; i -= 1) {
+        const code = base.charCodeAt(i);
+        if (end === -1) end = i + 1;
+        if (code === 0x2e) {
+            if (startDot === -1) startDot = i;
+            else if (preDotState !== 1) preDotState = 1;
+        } else if (startDot !== -1) preDotState = -1;
+    }
+    let ext = '';
+    if (startDot !== -1 && end !== -1 && preDotState !== 0
+        && !(preDotState === 1 && startDot === end - 1 && startDot === 1)) {
+        ext = base.slice(startDot, end);
+    }
+    return { stem: base.slice(0, base.length - ext.length), ext };
+}
+function hostBookStem(name) {
+    return hostBaseParts(hostBookFileName(name)).stem;
+}
+function isHostBookNameFaithful(name) {
+    if (typeof name !== 'string' || !name) return false;
+    const { stem, ext } = hostBaseParts(hostBookFileName(name));
+    return ext === '.json' && stem === name;
+}
+
 export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
     EntryWrites.reset();
     const panel = { isConnected: true };
@@ -230,6 +299,9 @@ export function createSessionHarness({ ttl = 30 * 60 * 1000, max = 8 } = {}) {
         postBook,
         readBookFromDisk,
         readBookFromDiskResult,
+        hostBookFileName,
+        hostBookStem,
+        isHostBookNameFaithful,
         acceptBookSnapshot,
         forgetBook: name => { cache.delete(name); },
         stableStringify,

@@ -106,6 +106,17 @@ export function hostBookStem(name) {
     return hostBaseParts(hostBookFileName(name)).stem;
 }
 
+/**
+ * 输入名是否与宿主实际读写的书名一致：清洗、截断后仍叫 `${name}.json`，stem 仍等于 name。
+ * 半角冒号等非法字符会被清掉、超长名会被 255 字节截断、Windows 保留名会被清空；
+ * 这类名字若继续操作，覆盖确认、绑定、缓存看到的会是另一个名字，入口应尽早提示改名。
+ */
+export function isHostBookNameFaithful(name) {
+    if (typeof name !== 'string' || !name) return false;
+    const { stem, ext } = hostBaseParts(hostBookFileName(name));
+    return ext === '.json' && stem === name;
+}
+
 /** 是否与宿主 readWorldInfoFile(..., true) 的缺书占位完全相同：仅一个空的 entries 对象。 */
 export function isMissingPlaceholder(data) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return false;

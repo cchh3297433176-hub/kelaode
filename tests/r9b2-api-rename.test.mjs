@@ -25,6 +25,9 @@ function loadApi(disk, hooks = {}) {
         getCharaFilename: () => 'a.png', world_info: { charLore: [] }, world_names: Object.keys(disk), selected_world_info: [],
         CONFIG: {}, STATE: {}, logger: { info() {}, warn() {}, error() {}, debug() {} },
         readBookFromDisk: async name => (name in disk ? JSON.parse(JSON.stringify(disk[name])) : null),
+        readBookFromDiskResult: async name => (name in disk
+            ? { status: 'ok', data: JSON.parse(JSON.stringify(disk[name])), error: null }
+            : { status: 'missing', data: null, error: null }),
         writeBookChecked: async (name, data) => {
             if (hooks.write) return hooks.write(name, data, disk);
             disk[name] = JSON.parse(JSON.stringify(data));

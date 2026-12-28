@@ -5,7 +5,7 @@ import { getCharaFilename } from '../../../utils.js';
 import { world_info, world_names, selected_world_info } from '../../../world-info.js';
 import { CONFIG, STATE } from './state.js';
 import { logger } from './logger.js';
-import { forgetBook, postBook, readBookFromDisk, stableStringify, writeBookChecked } from './worldbook-io.js';
+import { forgetBook, postBook, readBookFromDisk, readBookFromDiskResult, stableStringify, writeBookChecked } from './worldbook-io.js';
 import { ENTRY_TAG, entryFingerprint, freshTag, parseUid, planEntryDiff } from './worldbook-identity.js';
 
 // 条目自身的真实标记（空串/非字符串视为没有）。结构入口只用它做老数据的兜底判断。
@@ -650,16 +650,20 @@ export const API = {
             return { ok: false, stage: 'create', created: false, httpStatus: posted.httpStatus, error: `HTTP ${posted.httpStatus}` };
         }
         // 文件结果单独核对：edit 明确成功或回包丢失，都以权威读回的文件内容为准，不能只看请求状态。
-        let read = null;
+        // 用结构化结果保留 emptyShell：名单确认存在但只读到空壳时，无法证明这份空书是本次新建写入的。
+        let read;
         try {
-            read = await readBookFromDisk(name, { syncCache: false });
+            read = await readBookFromDiskResult(name, { syncCache: false });
         } catch (error) {
+            read = { status: 'error', data: null, error: String(error?.message || error) };
+        }
+        if (read.status === 'error') {
             return {
                 ok: false, stage: 'verify', created: null, pending: true, posted: posted.status,
-                error: '无法核对新建结果：' + String(error?.message || error),
+                error: '无法核对新建结果：' + (read.error || '读取失败'),
             };
         }
-        if (!read) {
+        if (read.status === 'missing') {
             return {
                 ok: false, stage: 'create', created: false,
                 error: posted.status === 'unknown'
@@ -667,7 +671,15 @@ export const API = {
                     : '写入后读不到新世界书',
             };
         }
-        if (stableStringify(read) !== stableStringify(data)) {
+        // 写入没有拿到明确成功、读回又只是空壳：不能认领这份空书（可能另页刚建同名空书），保留待核对、不自动重发。
+        if (read.emptyShell === true && posted.status !== 'sent') {
+            return {
+                ok: false, stage: 'verify', created: null, pending: true, posted: posted.status,
+                error: '新建请求结果未知，且只读到与缺书占位相同的空壳，无法确认是本次写入的新书',
+            };
+        }
+        const book = read.data;
+        if (stableStringify(book) !== stableStringify(data)) {
             return {
                 ok: false, stage: 'verify', created: false, newExists: true,
                 error: '新世界书内容与写入不一致，未认领',
@@ -680,7 +692,7 @@ export const API = {
             // 文件已确认创建；书单刷新失败单独上报，不把已落盘的新书说成创建失败。
             listRefreshError = String(error?.message || error);
         }
-        return { ok: true, stage: 'created', created: true, data: read, listRefreshError };
+        return { ok: true, stage: 'created', created: true, data: book, listRefreshError };
     },
     async deleteWorldbook(name, options = {}) {
         const structured = !!(options && options.structured);
@@ -947,12 +959,24 @@ export const API = {
                     || (failureStatus == null && (/HTTP\s+\d{3}/.test(String(error?.message || error))
                         || /写入参数无效/.test(String(error?.message || error))));
                 let observedExists = null;
+                let unclaimedShell = false;
                 try {
-                    const observed = await readBookFromDisk(newName, { syncCache: false });
-                    observedExists = !!observed;
-                    if (!explicitFailure && observed && stableStringify(observed) === stableStringify(data)) {
-                        verification = observed;
-                        stages.writeNew = 'verified-after-unknown';
+                    // 结构化读回保留 emptyShell：名单确认存在但 GET 只回空壳时，无法证明这份空书是本操作写入的副本
+                    // （另一页可能刚好先建了同名空书），不能当 verified-after-unknown，更不能据此删旧、迁移绑定或通知成功。
+                    const observed = await readBookFromDiskResult(newName, { syncCache: false });
+                    if (observed.status === 'ok') {
+                        observedExists = true;
+                        if (observed.emptyShell === true) {
+                            stages.writeNew = 'unknown';
+                            if (!explicitFailure) unclaimedShell = true;
+                        } else if (!explicitFailure && stableStringify(observed.data) === stableStringify(data)) {
+                            verification = observed.data;
+                            stages.writeNew = 'verified-after-unknown';
+                        }
+                    } else if (observed.status === 'missing') {
+                        observedExists = false;
+                    } else {
+                        stages.writeNew = 'unknown';
                     }
                 } catch {
                     stages.writeNew = 'unknown';
@@ -961,7 +985,9 @@ export const API = {
                     stages.writeNew = explicitFailure
                         ? 'failed'
                         : (stages.writeNew === 'unknown' ? 'unknown' : 'failed');
-                    return report('write-new', error, true, observedExists, {
+                    return report('write-new', unclaimedShell
+                        ? '写新结果未知，且新名只读到与缺书占位相同的空壳，无法确认是本次写入，未认领'
+                        : error, true, observedExists, {
                         stages: { writeNew: stages.writeNew },
                         expectedData: data,
                     });
