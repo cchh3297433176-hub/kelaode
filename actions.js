@@ -1147,19 +1147,19 @@ export const Actions = {
     /**
      * 把写入结果按实际落盘情况说清楚，并在部分/冲突时按磁盘重载面板。
      */
-    async reportWriteOutcome(outcome, { success, none } = {}) {
+    async reportWriteOutcome(outcome, { success, none, panelUpdated = false } = {}) {
         if (!outcome) return;
         switch (outcome.status) {
             case 'ok':
                 if (success) toastr.success(success);
-                await this.reloadCurrentBookQuietly(outcome.book);
+                if (!panelUpdated) await this.reloadCurrentBookQuietly(outcome.book);
                 break;
             case 'none':
                 if (none) toastr.info(none);
                 break;
             case 'partial':
                 toastr.warning(`${outcome.changed} 项已保存，${outcome.conflicts.length} 项已有外部修改，未写入`);
-                await this.reloadCurrentBookQuietly(outcome.book);
+                if (!panelUpdated) await this.reloadCurrentBookQuietly(outcome.book);
                 break;
             case 'conflict':
                 toastr.warning(`${outcome.conflicts.length} 项已有外部修改或已被删除，未写入`);
@@ -2317,6 +2317,10 @@ export const Actions = {
                 if (session.intentCount() > 0 || session.batch) {
                     return { ...empty, status: 'cancelled', reason: 'dirty', book };
                 }
+                // 最后一次读取也可能跨过切书或关闭面板。
+                if (!EntryWrites.stillOwned(ticket.token) || STATE.currentBookName !== book
+                    || STATE.loadIntentId !== ticket.intentId || contextEpoch !== ticket.epoch
+                    || sessions.get(book) !== session || this.isStaleSession(session)) return fail('changed', 'rejected');
                 const posted = await postBook(book, next);
                 if (posted.status === 'sent') {
                     // 回读令牌在请求发出前取：若等待期间有更晚的读/确认写被接纳，这份旧回包只能当历史。
@@ -2358,7 +2362,14 @@ export const Actions = {
                     && session.acceptRead(outcome.readToken, { strict: true })) {
                     acceptBookSnapshot(book, outcome.disk);
                     if (EntryWrites.stillOwned(ticket.token) && STATE.currentBookName === book) {
-                        await this.loadBook(book);
+                        // 不可递归只改开关，直接使用刚核验的回读。整书替换或并发编辑仍走完整加载。
+                        if (ticket.kind === 'batch-exclude-recursion' && session.canDoStructure() && session.identityIndex
+                            && !isSuspectedReplacement(session.identityIndex, indexBook(outcome.disk))
+                            && session.observe(outcome.disk, outcome.readToken)) {
+                            this.applySessionView(session);
+                        } else {
+                            await this.loadBook(book);
+                        }
                     } else {
                         session.observe(outcome.disk, outcome.readToken);
                     }
@@ -2584,8 +2595,9 @@ export const Actions = {
     async batchSetExcludeRecursion(uids, value = true, token = null, targets = null) {
         const owned = token ? (EntryWrites.stillOwned(token) ? token : null) : EntryWrites.capture();
         if (!owned) {
-            this.rejectEntryWrite('batch-exclude-recursion');
-            throw new Error('这份列表已不是当前世界书的，未写入');
+            throw Object.assign(new Error(EntryWrites.isLoading()
+                ? '世界书正在加载，完成后再操作'
+                : '这份列表已不是当前世界书的，请重新打开'), { code: 'STALE_LIST' });
         }
         const frozen = Array.isArray(targets) && targets.length ? targets : this.captureStructureEvidence(uids, owned);
         const ticket = this.structureTicket('batch-exclude-recursion', owned);
@@ -2617,15 +2629,20 @@ export const Actions = {
         });
         if (outcome.status === 'failed' || outcome.status === 'rejected' || outcome.status === 'cancelled'
             || outcome.status === 'unconfirmed' || outcome.status === 'posted-unverified') {
-            if (outcome.status === 'rejected') throw new Error('这份列表已不是当前世界书的，未写入');
+            if (outcome.status === 'rejected') this.rejectEntryWrite('batch-exclude-recursion');
+            if (outcome.status === 'cancelled' && outcome.reason === 'changed') {
+                toastr.warning('保存前世界书已变化，请重新打开列表核对');
+            }
             return {
                 ok: false, status: outcome.status === 'unconfirmed' || outcome.status === 'posted-unverified' ? 'failed' : outcome.status,
                 changed: 0, changedUids: [], conflicts: outcome.conflicts || [], book: owned.book,
             };
         }
-        await this.reportWriteOutcome({ ...outcome, book: owned.book }, { success: '已批量更新', none: '这些条目已经是目标状态' });
-        UI.renderGlobalStats();
-        uids.forEach(uid => UI.updateCardStatus(uid));
+        // 已写入的批次在锁外处理过视图。只读结果才需要刷新尚未变化的旧面板。
+        if (outcome.status === 'none' && EntryWrites.stillOwned(owned)) await this.reloadCurrentBookQuietly(owned.book);
+        await this.reportWriteOutcome({ ...outcome, book: owned.book }, {
+            success: '已批量更新', none: '这些条目已经是目标状态', panelUpdated: true,
+        });
         return { ...outcome, ok: outcome.status === 'ok' || outcome.status === 'none' || outcome.status === 'partial', book: owned.book };
     },
     

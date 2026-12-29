@@ -293,7 +293,7 @@ export function applyRandomGroup(book, group, selected, previousMembers, count =
             }
         }
     }
-    const byId = new Map(index.entries.values().map(target => [target.uid, target.raw]));
+    const byId = new Map(Array.from(index.entries.values(), target => [target.uid, target.raw]));
     for (const uid of selectedIds) {
         const entry = byId.get(Number(uid));
         if (!entry || (!memberIds.has(Number(uid)) && (groupNames(entry).length || hasTriggerRestrictions(entry)))) {

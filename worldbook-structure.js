@@ -188,6 +188,13 @@ export function planFieldChanges(diskData, items) {
             continue;
         }
         const target = index.entries.get(uid);
+        // 同一个唯一标记的开关已打开时无需写，不能把重复提交记作冲突。
+        // 不放宽任何真实写入、换标、无标或多字段操作的核验。
+        if (relation === 'same' && fieldNames.length === 1 && fields.excludeRecursion === true
+            && target.raw.excludeRecursion === true) {
+            receipts.push({ uid, field: 'excludeRecursion', kind: 'already', value: true });
+            continue;
+        }
         if (item.evidence?.snapshot != null && target.snapshot !== item.evidence.snapshot) {
             for (const field of fieldNames) {
                 receipts.push({ uid, field, kind: 'reject', reason: 'changed' });

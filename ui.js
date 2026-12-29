@@ -2655,18 +2655,29 @@ export const UI = {
         this.setupModalPositioning(overlay.querySelector('.wb-warning-modal'), overlay);
 
         const fixAllBtn = overlay.querySelector('#btn-ers-fix-all');
+        const label = fixAllBtn.querySelector('span');
+        const idleLabel = label.textContent;
         fixAllBtn.onclick = async () => {
-            if (!confirm(`确定要将 ${badEntries.length} 个条目的「不可递归」设为 True 吗？`)) return;
+            if (fixAllBtn.disabled || !overlay.isConnected) return;
+            if (!confirm(`确定要为 ${badEntries.length} 个条目启用「不可递归」吗？`)) return;
+            fixAllBtn.disabled = true;
+            fixAllBtn.setAttribute('aria-busy', 'true');
+            label.textContent = '正在保存…';
             try {
                 const outcome = await Actions.batchSetExcludeRecursion(badEntries.map(e => e.uid), true, writeToken, frozenTargets);
-                // 全部/部分/冲突/没有变化都由 Actions 按真实落盘结果提示并重载，
-                // 这里只负责收尾界面；失败/未确认时保留弹窗让用户重试
-                if (outcome?.status === 'failed' || outcome?.status === 'rejected' || outcome?.status === 'unconfirmed' || outcome?.status === 'cancelled') return;
-                overlay.remove();
-                this.renderGlobalStats();
-                badEntries.forEach(e => this.updateCardStatus(e.uid));
+                if (['ok', 'partial', 'conflict', 'none', 'rejected'].includes(outcome?.status)
+                    || !EntryWrites.stillOwned(writeToken)) overlay.remove();
             } catch (e) {
-                toastr.error('批量更新失败: ' + e.message);
+                if (e.code === 'STALE_LIST') {
+                    overlay.remove();
+                    toastr.warning(e.message);
+                } else {
+                    toastr.error('批量更新失败: ' + e.message);
+                }
+            } finally {
+                fixAllBtn.disabled = false;
+                fixAllBtn.removeAttribute('aria-busy');
+                label.textContent = idleLabel;
             }
         };
 
